@@ -10,6 +10,8 @@ const TIMER_NAME: &str = "aums-notify.timer";
 pub struct ScheduleState {
     pub enabled: bool,
     pub time: String,
+    pub assignments: bool,
+    pub attendance: bool,
 }
 
 fn systemd_user_dir() -> PathBuf {
@@ -19,11 +21,14 @@ fn systemd_user_dir() -> PathBuf {
 }
 
 pub fn current_state() -> ScheduleState {
-    let timer_path = systemd_user_dir().join(TIMER_NAME);
+    let dir = systemd_user_dir();
+    let timer_path = dir.join(TIMER_NAME);
     if !timer_path.exists() {
         return ScheduleState {
             enabled: false,
             time: "17:30".to_string(),
+            assignments: true,
+            attendance: true,
         };
     }
 
@@ -36,6 +41,10 @@ pub fn current_state() -> ScheduleState {
         })
         .unwrap_or_else(|| "17:30".to_string());
 
+    let service_body = fs::read_to_string(dir.join(SERVICE_NAME)).unwrap_or_default();
+    let assignments = service_body.lines().any(|l| l.contains("--notify assignments"));
+    let attendance = service_body.lines().any(|l| l.contains("--notify attendance"));
+
     let enabled = Command::new("systemctl")
         .args(["--user", "is-enabled", "--quiet", TIMER_NAME])
         .stdout(Stdio::null())
@@ -44,10 +53,18 @@ pub fn current_state() -> ScheduleState {
         .map(|s| s.success())
         .unwrap_or(false);
 
-    ScheduleState { enabled, time }
+    ScheduleState {
+        enabled,
+        time,
+        assignments: if service_body.is_empty() { true } else { assignments },
+        attendance: if service_body.is_empty() { true } else { attendance },
+    }
 }
 
-pub fn enable(time: &str) -> Result<()> {
+pub fn enable(time: &str, assignments: bool, attendance: bool) -> Result<()> {
+    if !assignments && !attendance {
+        return disable();
+    }
     let clean = normalize_hhmm(time)?;
     let dir = systemd_user_dir();
     fs::create_dir_all(&dir)?;
@@ -57,10 +74,17 @@ pub fn enable(time: &str) -> Result<()> {
         .display()
         .to_string();
 
+    let mut exec_lines = String::new();
+    if assignments {
+        exec_lines.push_str(&format!("ExecStart=\"{exe}\" --plain --notify assignments\n"));
+    }
+    if attendance {
+        exec_lines.push_str(&format!("ExecStart=\"{exe}\" --plain --notify attendance\n"));
+    }
+
     let service = format!(
-        "[Unit]\nDescription=Daily AUMS assignment & attendance notification\n\n\
-        [Service]\nType=oneshot\nExecStart=\"{exe}\" --plain --notify assignments\n\
-        ExecStart=\"{exe}\" --plain --notify attendance\n"
+        "[Unit]\nDescription=Daily AUMS notification\n\n\
+        [Service]\nType=oneshot\n{exec_lines}"
     );
     let timer = format!(
         "[Unit]\nDescription=Daily AUMS notification timer\n\n\
@@ -107,9 +131,11 @@ pub fn disable() -> Result<()> {
 pub fn print_status() -> Result<()> {
     let st = current_state();
     println!(
-        "Schedule: {} ({})",
+        "Schedule: {} ({}) · assignments: {}, attendance: {}",
         if st.enabled { "enabled" } else { "disabled" },
-        st.time
+        st.time,
+        if st.assignments { "on" } else { "off" },
+        if st.attendance { "on" } else { "off" }
     );
     let _ = Command::new("systemctl")
         .args(["--user", "list-timers", "aums-notify*"])

@@ -460,7 +460,12 @@ pub async fn run_inline_tui(
                         }
                         KeyCode::Enter => {
                             let t = buf.trim().to_string();
-                            if let Err(e) = schedule::enable(&t) {
+                            let (asg, att) = if sched.enabled {
+                                (sched.assignments, sched.attendance)
+                            } else {
+                                (true, true)
+                            };
+                            if let Err(e) = schedule::enable(&t, asg, att) {
                                 error_line = Some(e.to_string());
                             } else {
                                 sched = schedule::current_state();
@@ -482,14 +487,16 @@ pub async fn run_inline_tui(
                         KeyCode::Char('5') => active_tab = Tab::Schedule,
                         KeyCode::Enter if active_tab == Tab::Schedule => {
                             error_line = None;
-                            if indices[Tab::Schedule as usize] == 0 {
-                                if sched.enabled {
-                                    if let Err(e) = schedule::disable() {
-                                        error_line = Some(e.to_string());
-                                    } else {
-                                        sched.enabled = false;
-                                    }
-                                } else if let Err(e) = schedule::enable(&sched.time) {
+                            let sel = indices[Tab::Schedule as usize];
+                            if sel == 0 || sel == 1 {
+                                let (next_asg, next_att) = if !sched.enabled {
+                                    (sel == 0, sel == 1)
+                                } else if sel == 0 {
+                                    (!sched.assignments, sched.attendance)
+                                } else {
+                                    (sched.assignments, !sched.attendance)
+                                };
+                                if let Err(e) = schedule::enable(&sched.time, next_asg, next_att) {
                                     error_line = Some(e.to_string());
                                 } else {
                                     sched = schedule::current_state();
@@ -556,12 +563,12 @@ fn active_len(
         Tab::LateAllowed => late_ok.len(),
         Tab::Overdue => overdue.len(),
         Tab::Attendance => attendance.len(),
-        Tab::Schedule => 2,
+        Tab::Schedule => 3,
     }
 }
 
 fn clamp_indices(indices: &mut [usize; 5], p: usize, l: usize, o: usize, a: usize) {
-    for (idx, len) in indices.iter_mut().zip([p, l, o, a, 2]) {
+    for (idx, len) in indices.iter_mut().zip([p, l, o, a, 3]) {
         *idx = if len == 0 { 0 } else { (*idx).min(len - 1) };
     }
 }
@@ -713,32 +720,43 @@ fn build_list_rows(
         Tab::Schedule => {
             let sel0 = selected_idx == 0;
             let sel1 = selected_idx == 1;
-            let status_val = if sched.enabled { "enabled" } else { "disabled" };
-            let status_color = if sched.enabled { Color::Green } else { Color::Yellow };
+            let sel2 = selected_idx == 2;
+            let asg_on = sched.enabled && sched.assignments;
+            let att_on = sched.enabled && sched.attendance;
 
-            let row0 = Line::from(vec![
+            let toggle_row = |sel: bool, label: &str, on: bool| -> Line<'static> {
+                Line::from(vec![
+                    Span::styled(
+                        if sel { " ▸ " } else { "   " },
+                        Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{label} · "), Style::default().fg(Color::Gray)),
+                    Span::styled(
+                        if on { "enabled" } else { "disabled" },
+                        Style::default()
+                            .fg(if on { Color::Green } else { Color::Yellow })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" (enter to toggle)", Style::default().fg(Color::DarkGray)),
+                ])
+            };
+
+            let row0 = toggle_row(sel0, "✦ Assignments", asg_on);
+            let row1 = toggle_row(sel1, "◈ Attendance ", att_on);
+            let row2 = Line::from(vec![
                 Span::styled(
-                    if sel0 { " ▸ " } else { "   " },
+                    if sel2 { " ▸ " } else { "   " },
                     Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("⏰ Timer status · ", Style::default().fg(Color::Gray)),
-                Span::styled(status_val, Style::default().fg(status_color).add_modifier(Modifier::BOLD)),
-                Span::styled(" (press enter to toggle)", Style::default().fg(Color::DarkGray)),
-            ]);
-            let row1 = Line::from(vec![
-                Span::styled(
-                    if sel1 { " ▸ " } else { "   " },
-                    Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("◷ Daily time   · ", Style::default().fg(Color::Gray)),
+                Span::styled("◷ Daily time  · ", Style::default().fg(Color::Gray)),
                 Span::styled(sched.time.clone(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::styled(" (press enter to edit)", Style::default().fg(Color::DarkGray)),
+                Span::styled(" (enter to edit)", Style::default().fg(Color::DarkGray)),
             ]);
-            let row2 = Line::from(Span::styled(
-                "   • Sends notify-send alerts for pending/late work and attendance",
+            let row3 = Line::from(Span::styled(
+                "   • Uses systemd --user timer + notify-send",
                 Style::default().fg(Color::DarkGray),
             ));
-            vec![(row0, sel0), (row1, sel1), (row2, false)]
+            vec![(row0, sel0), (row1, sel1), (row2, sel2), (row3, false)]
         }
         Tab::Pending | Tab::LateAllowed | Tab::Overdue => {
             let list = match active {

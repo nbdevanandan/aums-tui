@@ -147,11 +147,19 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ScheduleAction {
-    /// Enable daily assignment & attendance notification timers
+    /// Enable daily notification timers
     Enable {
         /// Time in HH:MM format (default: 17:30)
         #[arg(long, default_value = "17:30")]
         time: String,
+
+        /// Skip assignment notifications
+        #[arg(long)]
+        no_assignments: bool,
+
+        /// Skip attendance notifications
+        #[arg(long)]
+        no_attendance: bool,
     },
     /// Disable and remove the daily notification timers
     Disable,
@@ -510,9 +518,13 @@ async fn cmd_doctor(config: &Config, cfg_path: Option<&std::path::Path>) -> Resu
 
 fn cmd_schedule(action: ScheduleAction) -> Result<()> {
     match action {
-        ScheduleAction::Enable { time } => {
-            schedule::enable(&time)?;
-            println!("Enabled daily AUMS notification timer at {time}.");
+        ScheduleAction::Enable {
+            time,
+            no_assignments,
+            no_attendance,
+        } => {
+            schedule::enable(&time, !no_assignments, !no_attendance)?;
+            println!("Updated daily AUMS notification timer ({time}).");
         }
         ScheduleAction::Disable => {
             schedule::disable()?;
