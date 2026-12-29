@@ -1,0 +1,23 @@
+# Maintainer: Devanandan <nbdevanandan14 at gmail dot com>
+pkgname=aums-tui-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Fast Rust CLI and inline TUI for Amrita University AUMS'
+arch=('x86_64')
+url='https://github.com/nbdevanandan/aums-tui'
+license=('GPL-3.0-or-later')
+depends=('dbus')
+optdepends=('libnotify: desktop notifications with --notify')
+source=(
+  "aums-linux-x86_64-${pkgver}.tar.gz::https://github.com/nbdevanandan/aums-tui/releases/download/v${pkgver}/aums-linux-x86_64.tar.gz"
+  'LICENSE-app'
+)
+sha256sums=(
+  'd0e82133957af7782a0f0d06c44532d457f6ccebf1863e1d87f555053a7dea2f'
+  'fb981668c18a279e285fc4d83fba1e836cc84dd4daa73c9697d3cfd2d8aca6e0'
+)
+
+package() {
+  install -Dm755 "$srcdir/aums" "$pkgdir/usr/bin/aums"
+  install -Dm644 "$srcdir/LICENSE-app" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

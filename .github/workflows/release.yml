@@ -45,12 +45,19 @@ jobs:
 
       - name: Package Linux and macOS binary
         if: runner.os != 'Windows'
-        run: tar -czf "${{ matrix.archive }}" -C target/release "${{ matrix.binary }}"
+        run: |
+          mkdir -p release-stage
+          cp "target/release/${{ matrix.binary }}" release-stage/
+          cp LICENSE release-stage/
+          tar -czf "${{ matrix.archive }}" -C release-stage .
 
       - name: Package Windows binary
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path "target/release/${{ matrix.binary }}" -DestinationPath "${{ matrix.archive }}"
+        run: |
+          New-Item -ItemType Directory -Path release-stage | Out-Null
+          Copy-Item "target/release/${{ matrix.binary }}", "LICENSE" -Destination release-stage
+          Compress-Archive -Path "release-stage/*" -DestinationPath "${{ matrix.archive }}"
 
       - name: Upload packaged binary
         uses: actions/upload-artifact@v4

@@ -3,6 +3,7 @@ name = "aums-tui"
 version = "0.1.0"
 edition = "2024"
 description = "Fast Rust CLI and 9-line inline TUI for Amrita University AUMS (CAS + Sakai)"
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "aums"

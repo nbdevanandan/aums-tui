@@ -1,0 +1,11 @@
+version = 1
+
+[[annotations]]
+path = ["PKGBUILD", ".SRCINFO", ".gitignore", "LICENSE", "REUSE.toml"]
+SPDX-FileCopyrightText = "2026 Devanandan"
+SPDX-License-Identifier = "0BSD"
+
+[[annotations]]
+path = "LICENSE-app"
+SPDX-FileCopyrightText = "2007 Free Software Foundation, Inc."
+SPDX-License-Identifier = "GPL-3.0-or-later"

@@ -1,0 +1,15 @@
+pkgbase = aums-tui-bin
+	pkgdesc = Fast Rust CLI and inline TUI for Amrita University AUMS
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/nbdevanandan/aums-tui
+	arch = x86_64
+	license = GPL-3.0-or-later
+	depends = dbus
+	optdepends = libnotify: desktop notifications with --notify
+	source = aums-linux-x86_64-0.1.0.tar.gz::https://github.com/nbdevanandan/aums-tui/releases/download/v0.1.0/aums-linux-x86_64.tar.gz
+	source = LICENSE-app
+	sha256sums = d0e82133957af7782a0f0d06c44532d457f6ccebf1863e1d87f555053a7dea2f
+	sha256sums = fb981668c18a279e285fc4d83fba1e836cc84dd4daa73c9697d3cfd2d8aca6e0
+
+pkgname = aums-tui-bin

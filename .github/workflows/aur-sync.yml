@@ -1,0 +1,99 @@
+name: Sync AUR package
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: GitHub release tag to sync, for example v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Check for AUR SSH credentials
+        id: aur-auth
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$AUR_SSH_PRIVATE_KEY" ]]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "AUR sync skipped. Add the AUR_SSH_PRIVATE_KEY repository secret after AUR account setup."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve release tag and checksum
+        if: steps.aur-auth.outputs.configured == 'true'
+        id: release
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          mkdir -p "$RUNNER_TEMP/aums-release"
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern SHA256SUMS \
+            --dir "$RUNNER_TEMP/aums-release"
+          checksum="$(awk '$2 == "aums-linux-x86_64.tar.gz" { print $1 }' "$RUNNER_TEMP/aums-release/SHA256SUMS")"
+          test -n "$checksum"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AUR SSH
+        if: steps.aur-auth.outputs.configured == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519 -H aur.archlinux.org > "$RUNNER_TEMP/aur-host-key"
+          ssh-keygen -lf "$RUNNER_TEMP/aur-host-key" | grep -Fq 'SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4'
+          cat "$RUNNER_TEMP/aur-host-key" >> ~/.ssh/known_hosts
+          cat >> ~/.ssh/config <<'EOF'
+          Host aur.archlinux.org
+            User aur
+            IdentityFile ~/.ssh/aur
+            IdentitiesOnly yes
+          EOF
+
+      - name: Clone AUR repository
+        if: steps.aur-auth.outputs.configured == 'true'
+        run: git clone ssh://aur@aur.archlinux.org/aums-tui-bin.git "$RUNNER_TEMP/aums-tui-bin"
+
+      - name: Update package metadata
+        if: steps.aur-auth.outputs.configured == 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          ARCHIVE_SHA256: ${{ steps.release.outputs.checksum }}
+        run: |
+          package_dir="$RUNNER_TEMP/aums-tui-bin"
+          cp packaging/aur/aums-tui-bin/.gitignore packaging/aur/aums-tui-bin/PKGBUILD packaging/aur/aums-tui-bin/LICENSE packaging/aur/aums-tui-bin/LICENSE-app packaging/aur/aums-tui-bin/REUSE.toml "$package_dir/"
+          python3 packaging/aur/update_metadata.py "$package_dir" "$VERSION" "$ARCHIVE_SHA256"
+
+      - name: Push package metadata to AUR
+        if: steps.aur-auth.outputs.configured == 'true'
+        working-directory: ${{ runner.temp }}/aums-tui-bin
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          git config user.name "AUMS TUI release bot"
+          git config user.email "aums-tui-release-bot@users.noreply.github.com"
+          git add .gitignore PKGBUILD .SRCINFO LICENSE LICENSE-app REUSE.toml
+          if git diff --cached --quiet; then
+            echo "AUR package is already current."
+            exit 0
+          fi
+          git commit -m "Update to ${VERSION}"
+          git push origin HEAD:master

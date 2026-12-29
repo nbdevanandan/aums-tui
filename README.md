@@ -46,4 +46,10 @@ aums -h                      # Print command help
 cargo install --path .
 ```
 
+Licensed under the GNU General Public License v3.0 or later. See [LICENSE](LICENSE).
+
 Tagged versions are built for Linux x86_64, macOS arm64, and Windows x86_64. Download the matching archive and checksum file from the repository's GitHub Releases page.
+
+## Arch Linux
+
+The `aums-tui-bin` AUR recipe is maintained in [`packaging/aur/aums-tui-bin`](packaging/aur/aums-tui-bin). The AUR sync workflow publishes it after a GitHub Release once the repository has an `AUR_SSH_PRIVATE_KEY` secret. Until then, the workflow skips the push; after adding the secret, run it manually with the release tag to publish the initial package.
