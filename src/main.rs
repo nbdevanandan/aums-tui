@@ -1,6 +1,7 @@
 mod attendance;
 mod client;
 mod config;
+mod grades;
 mod models;
 mod render;
 mod schedule;
@@ -15,7 +16,7 @@ use crate::config::{
 use crate::models::AssignmentBucket;
 use crate::render::{
     notify_assignments, notify_attendance, print_assignments_table, print_attendance_table,
-    print_courses_table,
+    print_courses_table, print_grades_table, print_marks_table,
 };
 use crate::tui::{Tab, run_inline_tui};
 use anyhow::{Context, Result, bail};
@@ -43,7 +44,7 @@ struct Cli {
     #[arg(short, long, global = true)]
     verbose: bool,
 
-    /// Print plain table output instead of the interactive 3-line TUI
+    /// Print plain table output instead of the interactive 9-line TUI
     #[arg(long, global = true)]
     plain: bool,
 
@@ -96,6 +97,14 @@ enum Commands {
         #[arg(short, long, value_parser = clap::value_parser!(u32).range(0..=100))]
         min: Option<u32>,
     },
+
+    /// Show published marks for the current semester
+    #[command(visible_alias = "m")]
+    Marks,
+
+    /// Show grades and GPA for the current semester
+    #[command(visible_alias = "g")]
+    Grades,
 
     /// List courses and assignment counts
     #[command(visible_alias = "c")]
@@ -176,7 +185,10 @@ async fn main() {
         && io::stdout().is_terminal()
         && matches!(
             cli.command,
-            None | Some(Commands::Assignments { .. }) | Some(Commands::Attendance { .. })
+            None | Some(Commands::Assignments { .. })
+                | Some(Commands::Attendance { .. })
+                | Some(Commands::Marks)
+                | Some(Commands::Grades)
         );
 
     init_logging(cli.verbose, will_tui);
@@ -224,7 +236,19 @@ async fn run(cli: Cli) -> Result<()> {
             if use_tui {
                 run_inline_tui(config, cli.config, tz, Tab::Pending, cli.reuse_only).await?;
             } else {
-                cmd_assignments(&config, cfg_path, tz, false, None, None, false, cli.json, cli.reuse_only, cli.notify).await?;
+                cmd_assignments(
+                    &config,
+                    cfg_path,
+                    tz,
+                    false,
+                    None,
+                    None,
+                    false,
+                    cli.json,
+                    cli.reuse_only,
+                    cli.notify,
+                )
+                .await?;
             }
         }
         Some(Commands::Assignments {
@@ -255,7 +279,30 @@ async fn run(cli: Cli) -> Result<()> {
             if use_tui && semester.is_none() && min.is_none() {
                 run_inline_tui(config, cli.config, tz, Tab::Attendance, cli.reuse_only).await?;
             } else {
-                cmd_attendance(&config, cfg_path, semester.as_deref(), min, cli.json, cli.reuse_only, cli.notify).await?;
+                cmd_attendance(
+                    &config,
+                    cfg_path,
+                    semester.as_deref(),
+                    min,
+                    cli.json,
+                    cli.reuse_only,
+                    cli.notify,
+                )
+                .await?;
+            }
+        }
+        Some(Commands::Marks) => {
+            if use_tui {
+                run_inline_tui(config, cli.config, tz, Tab::Marks, cli.reuse_only).await?;
+            } else {
+                cmd_marks(&config, cfg_path, cli.json, cli.reuse_only).await?;
+            }
+        }
+        Some(Commands::Grades) => {
+            if use_tui {
+                run_inline_tui(config, cli.config, tz, Tab::Grades, cli.reuse_only).await?;
+            } else {
+                cmd_grades(&config, cfg_path, cli.json, cli.reuse_only).await?;
             }
         }
         Some(Commands::Courses { refresh }) => {
@@ -327,7 +374,9 @@ async fn authenticated_client(
         Some(pw) => pw,
         None => {
             if !io::stdin().is_terminal() {
-                bail!("No password in OS keyring. Run `aums login` in a terminal or set AUMS_PASSWORD.");
+                bail!(
+                    "No password in OS keyring. Run `aums login` in a terminal or set AUMS_PASSWORD."
+                );
             }
             let pw = rpassword::prompt_password(format!("AUMS password for {}: ", cfg.username))?;
             if let Err(e) = keyring_save_password(&cfg.username, &pw) {
@@ -337,7 +386,9 @@ async fn authenticated_client(
         }
     };
 
-    client.login_with_retries(&cfg.username, &password, 3).await?;
+    client
+        .login_with_retries(&cfg.username, &password, 3)
+        .await?;
     Ok(client)
 }
 
@@ -421,6 +472,48 @@ async fn cmd_attendance(
     print_attendance_table(&sem, &records, minimum, as_json)
 }
 
+async fn cmd_marks(
+    config: &Config,
+    cfg_path: Option<&std::path::Path>,
+    as_json: bool,
+    reuse_only: bool,
+) -> Result<()> {
+    let cfg_path_buf = cfg_path.map(PathBuf::from);
+    let client = authenticated_client(config, cfg_path_buf.as_ref(), reuse_only, false).await?;
+
+    let report = match client.get_marks().await {
+        Ok(report) => report,
+        Err(AumsError::PortalExpired) if !reuse_only => {
+            let fresh = authenticated_client(config, cfg_path_buf.as_ref(), false, true).await?;
+            fresh.get_marks().await?
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    print_marks_table(&report, as_json)
+}
+
+async fn cmd_grades(
+    config: &Config,
+    cfg_path: Option<&std::path::Path>,
+    as_json: bool,
+    reuse_only: bool,
+) -> Result<()> {
+    let cfg_path_buf = cfg_path.map(PathBuf::from);
+    let client = authenticated_client(config, cfg_path_buf.as_ref(), reuse_only, false).await?;
+
+    let report = match client.get_grades().await {
+        Ok(report) => report,
+        Err(AumsError::PortalExpired) if !reuse_only => {
+            let fresh = authenticated_client(config, cfg_path_buf.as_ref(), false, true).await?;
+            fresh.get_grades().await?
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    print_grades_table(&report, as_json)
+}
+
 async fn cmd_courses(
     config: &Config,
     cfg_path: Option<&std::path::Path>,
@@ -479,7 +572,10 @@ async fn cmd_login(
     }
 
     let password = if reset_password {
-        anyhow::ensure!(io::stdin().is_terminal(), "--reset-password needs an interactive terminal");
+        anyhow::ensure!(
+            io::stdin().is_terminal(),
+            "--reset-password needs an interactive terminal"
+        );
         rpassword::prompt_password(format!("AUMS password for {}: ", config.username))?
     } else if let Some(pw) = keyring_get_password(&config.username) {
         pw
@@ -493,26 +589,56 @@ async fn cmd_login(
         println!("Password saved in OS keyring for {}.", config.username);
     }
 
-    client.login_with_retries(&config.username, &password, 3).await?;
+    client
+        .login_with_retries(&config.username, &password, 3)
+        .await?;
     println!("Logged in as {} and cached session.", config.username);
     Ok(())
 }
 
 async fn cmd_doctor(config: &Config, cfg_path: Option<&std::path::Path>) -> Result<()> {
-    let target_cfg = cfg_path.map(PathBuf::from).unwrap_or_else(default_config_path);
-    println!("Config:   {} ({})", target_cfg.display(), if target_cfg.exists() { "exists" } else { "default" });
-    println!("Username: {}", if config.username.is_empty() { "<unset>" } else { &config.username });
+    let target_cfg = cfg_path
+        .map(PathBuf::from)
+        .unwrap_or_else(default_config_path);
+    println!(
+        "Config:   {} ({})",
+        target_cfg.display(),
+        if target_cfg.exists() {
+            "exists"
+        } else {
+            "default"
+        }
+    );
+    println!(
+        "Username: {}",
+        if config.username.is_empty() {
+            "<unset>"
+        } else {
+            &config.username
+        }
+    );
     println!("Campus:   {} ({})", config.campus, config.root());
     println!(
         "Keyring:  {}",
-        if keyring_has_password(&config.username) { "password stored" } else { "not stored" }
+        if keyring_has_password(&config.username) {
+            "password stored"
+        } else {
+            "not stored"
+        }
     );
     let sess = session_path();
-    println!("Session:  {} ({})", sess.display(), if sess.exists() { "cached" } else { "none" });
+    println!(
+        "Session:  {} ({})",
+        sess.display(),
+        if sess.exists() { "cached" } else { "none" }
+    );
 
     let client = AumsClient::new(config.clone())?;
     let valid = client.load_cached_session().await;
-    println!("Valid:    {}", if valid { "yes (authenticated)" } else { "no" });
+    println!(
+        "Valid:    {}",
+        if valid { "yes (authenticated)" } else { "no" }
+    );
     Ok(())
 }
 

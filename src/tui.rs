@@ -2,9 +2,9 @@ use crate::attendance::{AttendanceRecord, overall_summary};
 use crate::client::{AumsClient, AumsError};
 use crate::config::{
     Config, DashboardCache, detect_campus_from_username, keyring_get_password,
-    keyring_save_password, load_dashboard_cache, resolve_campus, save_config,
-    save_dashboard_cache,
+    keyring_save_password, load_dashboard_cache, resolve_campus, save_config, save_dashboard_cache,
 };
+use crate::grades::{GradesReport, MarksReport};
 use crate::models::{Assignment, AssignmentBucket, Site};
 use crate::schedule::{self, ScheduleState};
 use anyhow::Result;
@@ -37,6 +37,8 @@ pub enum Tab {
     Overdue,
     Attendance,
     Schedule,
+    Marks,
+    Grades,
 }
 
 impl Tab {
@@ -46,17 +48,21 @@ impl Tab {
             Self::LateAllowed => Self::Overdue,
             Self::Overdue => Self::Attendance,
             Self::Attendance => Self::Schedule,
-            Self::Schedule => Self::Pending,
+            Self::Schedule => Self::Marks,
+            Self::Marks => Self::Grades,
+            Self::Grades => Self::Pending,
         }
     }
 
     fn prev(self) -> Self {
         match self {
-            Self::Pending => Self::Schedule,
+            Self::Pending => Self::Grades,
             Self::LateAllowed => Self::Pending,
             Self::Overdue => Self::LateAllowed,
             Self::Attendance => Self::Overdue,
             Self::Schedule => Self::Attendance,
+            Self::Marks => Self::Schedule,
+            Self::Grades => Self::Marks,
         }
     }
 }
@@ -114,6 +120,8 @@ enum TuiMsg {
         late_ok: Vec<AssignmentView>,
         overdue: Vec<AssignmentView>,
         attendance: Vec<AttendanceRecord>,
+        marks: Option<Box<MarksReport>>,
+        grades: Option<Box<GradesReport>>,
         semester: String,
         synced_at: String,
     },
@@ -162,11 +170,13 @@ pub async fn run_inline_tui(
     let _ = cmd_tx.send(WorkerCmd::Refresh).await;
 
     let mut active_tab = initial_tab;
-    let mut indices = [0usize; 5];
+    let mut indices = [0usize; 7];
     let mut pending: Vec<AssignmentView> = Vec::new();
     let mut late_ok: Vec<AssignmentView> = Vec::new();
     let mut overdue: Vec<AssignmentView> = Vec::new();
     let mut attendance: Vec<AttendanceRecord> = Vec::new();
+    let mut marks: Option<MarksReport> = None;
+    let mut grades: Option<GradesReport> = None;
     let mut semester = String::new();
     let mut sched: ScheduleState = schedule::current_state();
     let mut status_badge = "◌ connecting".to_string();
@@ -185,6 +195,8 @@ pub async fn run_inline_tui(
         overdue = o;
         attendance = cached.attendance;
         semester = cached.semester;
+        marks = cached.marks;
+        grades = cached.grades;
         let cached_at = DateTime::from_timestamp(cached.saved_at, 0)
             .map(|dt| dt.with_timezone(&tz).format("%H:%M").to_string())
             .unwrap_or_else(|| "cached".to_string());
@@ -205,7 +217,10 @@ pub async fn run_inline_tui(
             let width = area.width as usize;
 
             // Transparent background so terminal opacity/blur shines through
-            frame.render_widget(Block::default().style(Style::default().bg(BG_TRANSPARENT)), area);
+            frame.render_widget(
+                Block::default().style(Style::default().bg(BG_TRANSPARENT)),
+                area,
+            );
 
             let rows = Layout::vertical([
                 Constraint::Length(1),
@@ -223,6 +238,8 @@ pub async fn run_inline_tui(
                     late_ok.len(),
                     overdue.len(),
                     attendance.len(),
+                    marks_len(marks.as_ref()),
+                    grades.as_ref().map_or(0, |report| report.grades.len()),
                     &semester,
                     &sched,
                     &status_badge,
@@ -234,19 +251,39 @@ pub async fn run_inline_tui(
             // Row 1: Summary / Input Prompt / Error
             let summary_line = match &input_mode {
                 InputMode::Username { buf } => Line::from(vec![
-                    Span::styled(" 🔑 Login ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        " 🔑 Login ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled("· username: ", Style::default().fg(Color::Gray)),
                     Span::styled(format!("{buf}_"), Style::default().fg(Color::Yellow)),
                 ]),
                 InputMode::Campus { buf, .. } => Line::from(vec![
-                    Span::styled(" 🏫 Campus ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                    Span::styled("(am/cb/bl/ch/kh/av or URL): ", Style::default().fg(Color::Gray)),
+                    Span::styled(
+                        " 🏫 Campus ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "(am/cb/bl/ch/kh/av or URL): ",
+                        Style::default().fg(Color::Gray),
+                    ),
                     Span::styled(format!("{buf}_"), Style::default().fg(Color::Yellow)),
                 ]),
-                InputMode::Password { username, campus, buf, .. } => Line::from(vec![
+                InputMode::Password {
+                    username,
+                    campus,
+                    buf,
+                    ..
+                } => Line::from(vec![
                     Span::styled(
                         format!(" 🔑 {username} ({campus}) "),
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled("· password: ", Style::default().fg(Color::Gray)),
                     Span::styled(
@@ -257,8 +294,16 @@ pub async fn run_inline_tui(
                 InputMode::Schedule { buf, enabled } => {
                     let state_txt = if *enabled { "enabled" } else { "disabled" };
                     Line::from(vec![
-                        Span::styled(" ⏰ Daily Notify ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("({state_txt}) · time HH:MM: "), Style::default().fg(Color::Gray)),
+                        Span::styled(
+                            " ⏰ Daily Notify ",
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("({state_txt}) · time HH:MM: "),
+                            Style::default().fg(Color::Gray),
+                        ),
                         Span::styled(format!("{buf}_"), Style::default().fg(Color::Yellow)),
                     ])
                 }
@@ -275,6 +320,8 @@ pub async fn run_inline_tui(
                             &late_ok,
                             &overdue,
                             &attendance,
+                            marks.as_ref(),
+                            grades.as_ref(),
                             config.min_attendance,
                             indices[active_tab as usize],
                             width,
@@ -293,13 +340,19 @@ pub async fn run_inline_tui(
                 &late_ok,
                 &overdue,
                 &attendance,
+                marks.as_ref(),
+                grades.as_ref(),
                 &sched,
                 config.min_attendance,
                 width,
             );
             for (i, row_area) in list_rows.iter().enumerate() {
                 if let Some((line, selected)) = rendered_rows.get(i) {
-                    let bg = if *selected { BG_SELECTED } else { BG_TRANSPARENT };
+                    let bg = if *selected {
+                        BG_SELECTED
+                    } else {
+                        BG_TRANSPARENT
+                    };
                     frame.render_widget(
                         Paragraph::new(line.clone()).style(Style::default().bg(bg)),
                         *row_area,
@@ -310,7 +363,15 @@ pub async fn run_inline_tui(
             }
 
             // Row 8: Minimal contextual footer
-            let cur_len = active_len(active_tab, &pending, &late_ok, &overdue, &attendance);
+            let cur_len = active_len(
+                active_tab,
+                &pending,
+                &late_ok,
+                &overdue,
+                &attendance,
+                marks.as_ref(),
+                grades.as_ref(),
+            );
             let hint = match &input_mode {
                 InputMode::Normal => {
                     if error_line.is_some() {
@@ -365,6 +426,8 @@ pub async fn run_inline_tui(
                         late_ok: l,
                         overdue: o,
                         attendance: a,
+                        marks: m,
+                        grades: g,
                         semester: sem,
                         synced_at,
                     } => {
@@ -372,10 +435,20 @@ pub async fn run_inline_tui(
                         late_ok = l;
                         overdue = o;
                         attendance = a;
+                        marks = m.map(|report| *report);
+                        grades = g.map(|report| *report);
                         semester = sem;
                         error_line = None;
                         status_badge = format!("● {synced_at}");
-                        clamp_indices(&mut indices, pending.len(), late_ok.len(), overdue.len(), attendance.len());
+                        clamp_indices(
+                            &mut indices,
+                            pending.len(),
+                            late_ok.len(),
+                            overdue.len(),
+                            attendance.len(),
+                            marks_len(marks.as_ref()),
+                            grades.as_ref().map_or(0, |report| report.grades.len()),
+                        );
                     }
                 }
             }
@@ -505,6 +578,8 @@ pub async fn run_inline_tui(
                         KeyCode::Char('3') => active_tab = Tab::Overdue,
                         KeyCode::Char('4') => active_tab = Tab::Attendance,
                         KeyCode::Char('5') => active_tab = Tab::Schedule,
+                        KeyCode::Char('6') => active_tab = Tab::Marks,
+                        KeyCode::Char('7') => active_tab = Tab::Grades,
                         KeyCode::Enter if active_tab == Tab::Schedule => {
                             error_line = None;
                             let sel = indices[Tab::Schedule as usize];
@@ -529,14 +604,30 @@ pub async fn run_inline_tui(
                             }
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            let len = active_len(active_tab, &pending, &late_ok, &overdue, &attendance);
+                            let len = active_len(
+                                active_tab,
+                                &pending,
+                                &late_ok,
+                                &overdue,
+                                &attendance,
+                                marks.as_ref(),
+                                grades.as_ref(),
+                            );
                             if len > 0 {
                                 let idx = &mut indices[active_tab as usize];
                                 *idx = (*idx + 1) % len;
                             }
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
-                            let len = active_len(active_tab, &pending, &late_ok, &overdue, &attendance);
+                            let len = active_len(
+                                active_tab,
+                                &pending,
+                                &late_ok,
+                                &overdue,
+                                &attendance,
+                                marks.as_ref(),
+                                grades.as_ref(),
+                            );
                             if len > 0 {
                                 let idx = &mut indices[active_tab as usize];
                                 *idx = if *idx == 0 { len - 1 } else { *idx - 1 };
@@ -571,12 +662,24 @@ pub async fn run_inline_tui(
     Ok(())
 }
 
+fn marks_len(report: Option<&MarksReport>) -> usize {
+    report.map_or(0, |report| {
+        report
+            .rows
+            .iter()
+            .map(|row| row.values.iter().filter(|value| value.is_some()).count())
+            .sum()
+    })
+}
+
 fn active_len(
     tab: Tab,
     pending: &[AssignmentView],
     late_ok: &[AssignmentView],
     overdue: &[AssignmentView],
     attendance: &[AttendanceRecord],
+    marks: Option<&MarksReport>,
+    grades: Option<&GradesReport>,
 ) -> usize {
     match tab {
         Tab::Pending => pending.len(),
@@ -584,11 +687,21 @@ fn active_len(
         Tab::Overdue => overdue.len(),
         Tab::Attendance => attendance.len(),
         Tab::Schedule => 3,
+        Tab::Marks => marks_len(marks),
+        Tab::Grades => grades.map_or(0, |report| report.grades.len()),
     }
 }
 
-fn clamp_indices(indices: &mut [usize; 5], p: usize, l: usize, o: usize, a: usize) {
-    for (idx, len) in indices.iter_mut().zip([p, l, o, a, 3]) {
+fn clamp_indices(
+    indices: &mut [usize; 7],
+    p: usize,
+    l: usize,
+    o: usize,
+    a: usize,
+    m: usize,
+    g: usize,
+) {
+    for (idx, len) in indices.iter_mut().zip([p, l, o, a, 3, m, g]) {
         *idx = if len == 0 { 0 } else { (*idx).min(len - 1) };
     }
 }
@@ -600,6 +713,8 @@ fn build_tab_line(
     l: usize,
     o: usize,
     a: usize,
+    marks_count: usize,
+    grades_count: usize,
     semester: &str,
     sched: &ScheduleState,
     status_badge: &str,
@@ -624,14 +739,67 @@ fn build_tab_line(
     } else {
         "⏰ Schedule".to_string()
     };
+    let marks_label = tab_text("▤", "Marks", marks_count, active == Tab::Marks);
+    let grades_label = tab_text("✎", "Grades", grades_count, active == Tab::Grades);
 
-    let items = [
-        (Tab::Pending, tab_text("✦", "Pending", p, active == Tab::Pending), Color::Green),
-        (Tab::LateAllowed, tab_text("◷", "Late OK", l, active == Tab::LateAllowed), Color::Yellow),
-        (Tab::Overdue, tab_text("✕", "Overdue", o, active == Tab::Overdue), Color::Red),
+    let full_items = vec![
+        (
+            Tab::Pending,
+            tab_text("✦", "Pending", p, active == Tab::Pending),
+            Color::Green,
+        ),
+        (
+            Tab::LateAllowed,
+            tab_text("◷", "Late OK", l, active == Tab::LateAllowed),
+            Color::Yellow,
+        ),
+        (
+            Tab::Overdue,
+            tab_text("✕", "Overdue", o, active == Tab::Overdue),
+            Color::Red,
+        ),
         (Tab::Attendance, att_label, Color::Cyan),
         (Tab::Schedule, sched_label, Color::Magenta),
+        (Tab::Marks, marks_label, Color::LightBlue),
+        (Tab::Grades, grades_label, Color::LightCyan),
     ];
+    let compact_items = vec![
+        (Tab::Pending, format!("✦{p}"), Color::Green),
+        (Tab::LateAllowed, format!("◷{l}"), Color::Yellow),
+        (Tab::Overdue, format!("✕{o}"), Color::Red),
+        (
+            Tab::Attendance,
+            if semester.is_empty() {
+                format!("◈{a}")
+            } else {
+                format!("◈S{semester}")
+            },
+            Color::Cyan,
+        ),
+        (
+            Tab::Schedule,
+            if sched.enabled {
+                format!("⏰{}", sched.time)
+            } else {
+                "⏰".to_string()
+            },
+            Color::Magenta,
+        ),
+        (Tab::Marks, format!("▤{marks_count}"), Color::LightBlue),
+        (Tab::Grades, format!("✎{grades_count}"), Color::LightCyan),
+    ];
+    let used_for = |items: &[(Tab, String, Color)]| -> usize {
+        1 + items
+            .iter()
+            .map(|(_, text, _)| text.chars().count() + 2)
+            .sum::<usize>()
+    };
+    let right_len = status_badge.chars().count() + 1;
+    let items = if used_for(&full_items) + right_len <= width {
+        full_items
+    } else {
+        compact_items
+    };
 
     let mut spans = vec![Span::raw(" ")];
     let mut used = 1usize;
@@ -646,7 +814,6 @@ fn build_tab_line(
         spans.push(Span::raw("  "));
     }
 
-    let right_len = status_badge.chars().count() + 1;
     if width > used + right_len {
         spans.push(Span::raw(" ".repeat(width - used - right_len)));
     }
@@ -657,7 +824,10 @@ fn build_tab_line(
     } else {
         Color::Yellow
     };
-    spans.push(Span::styled(format!("{status_badge} "), Style::default().fg(badge_color)));
+    spans.push(Span::styled(
+        format!("{status_badge} "),
+        Style::default().fg(badge_color),
+    ));
     Line::from(spans)
 }
 
@@ -668,10 +838,79 @@ fn build_summary_line(
     late_ok: &[AssignmentView],
     overdue: &[AssignmentView],
     attendance: &[AttendanceRecord],
+    marks: Option<&MarksReport>,
+    grades: Option<&GradesReport>,
     min_att: u32,
     selected_idx: usize,
     width: usize,
 ) -> Line<'static> {
+    if active == Tab::Marks {
+        let Some(report) = marks else {
+            return Line::from(Span::styled(
+                " Marks · loading",
+                Style::default().fg(Color::DarkGray),
+            ));
+        };
+        let total = marks_len(Some(report));
+        let mut text = if report.semester.is_empty() {
+            " Marks".to_string()
+        } else {
+            format!(" Marks · Semester {}", report.semester)
+        };
+        if total == 0 {
+            text.push_str(" · no published marks");
+        } else {
+            let pos = if total > 1 {
+                format!(" ({}/{total})", selected_idx + 1)
+            } else {
+                String::new()
+            };
+            text.push_str(&format!(" · {total} entries{pos}"));
+        }
+        return Line::from(Span::styled(
+            truncate(&text, width),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if active == Tab::Grades {
+        let Some(report) = grades else {
+            return Line::from(Span::styled(
+                " Grades · loading",
+                Style::default().fg(Color::DarkGray),
+            ));
+        };
+        let mut text = if report.semester.is_empty() {
+            " Grades".to_string()
+        } else {
+            format!(" Grades · Semester {}", report.semester)
+        };
+        if let Some(sgpa) = &report.sgpa {
+            text.push_str(&format!(" · SGPA {sgpa}"));
+        }
+        if let Some(cgpa) = &report.cgpa {
+            text.push_str(&format!(" · CGPA {cgpa}"));
+        }
+        if report.grades.is_empty() {
+            text.push_str(" · no published grades");
+        } else {
+            let pos = if report.grades.len() > 1 {
+                format!(" ({}/{})", selected_idx + 1, report.grades.len())
+            } else {
+                String::new()
+            };
+            text.push_str(&format!(" · {} courses{pos}", report.grades.len()));
+        }
+        return Line::from(Span::styled(
+            truncate(&text, width),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     if active == Tab::Attendance {
         if let Some(overall) = overall_summary(attendance) {
             let pct = overall
@@ -705,13 +944,13 @@ fn build_summary_line(
         ));
     }
 
-    let len = active_len(active, pending, late_ok, overdue, attendance);
+    let len = active_len(active, pending, late_ok, overdue, attendance, marks, grades);
     let label = match active {
         Tab::Pending => "Upcoming & open assignments",
         Tab::LateAllowed => "Past due · late submission still accepted",
         Tab::Overdue => "Past due · closed",
         Tab::Schedule => "Daily desktop notifications (assignments + attendance)",
-        Tab::Attendance => unreachable!(),
+        Tab::Attendance | Tab::Marks | Tab::Grades => unreachable!(),
     };
     let pos = if len > 0 && active != Tab::Schedule {
         format!(" · {}/{len}", selected_idx + 1)
@@ -732,6 +971,8 @@ fn build_list_rows(
     late_ok: &[AssignmentView],
     overdue: &[AssignmentView],
     attendance: &[AttendanceRecord],
+    marks: Option<&MarksReport>,
+    grades: Option<&GradesReport>,
     sched: &ScheduleState,
     min_att: u32,
     width: usize,
@@ -748,7 +989,9 @@ fn build_list_rows(
                 Line::from(vec![
                     Span::styled(
                         if sel { " ▸ " } else { "   " },
-                        Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!("{label} · "), Style::default().fg(Color::Gray)),
                     Span::styled(
@@ -766,24 +1009,27 @@ fn build_list_rows(
             let row2 = Line::from(vec![
                 Span::styled(
                     if sel2 { " ▸ " } else { "   " },
-                    Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled("◷ Daily time  · ", Style::default().fg(Color::Gray)),
-                Span::styled(sched.time.clone(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    sched.time.clone(),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(" (enter to edit)", Style::default().fg(Color::DarkGray)),
             ]);
-            let row3 = Line::from(Span::styled(
-                "   • Uses systemd --user timer + notify-send",
-                Style::default().fg(Color::DarkGray),
-            ));
-            vec![(row0, sel0), (row1, sel1), (row2, sel2), (row3, false)]
+            vec![(row0, sel0), (row1, sel1), (row2, sel2)]
         }
         Tab::Pending | Tab::LateAllowed | Tab::Overdue => {
             let list = match active {
                 Tab::Pending => pending,
                 Tab::LateAllowed => late_ok,
                 Tab::Overdue => overdue,
-                Tab::Attendance | Tab::Schedule => unreachable!(),
+                Tab::Attendance | Tab::Schedule | Tab::Marks | Tab::Grades => unreachable!(),
             };
             if list.is_empty() {
                 let (msg, color) = match active {
@@ -792,7 +1038,10 @@ fn build_list_rows(
                     Tab::Overdue => (" · No overdue closed assignments", Color::DarkGray),
                     _ => ("", Color::DarkGray),
                 };
-                return vec![(Line::from(Span::styled(msg, Style::default().fg(color))), false)];
+                return vec![(
+                    Line::from(Span::styled(msg, Style::default().fg(color))),
+                    false,
+                )];
             }
 
             let start = window_start(selected_idx, list.len(), LIST_ROWS);
@@ -812,17 +1061,31 @@ fn build_list_rows(
                     let course_part = format!("{icon} {} · ", item.course);
                     let suffix = format!(" · {} ({})", item.time_to_submit, item.due_str);
                     let avail = width.saturating_sub(
-                        pointer.chars().count() + course_part.chars().count() + suffix.chars().count(),
+                        pointer.chars().count()
+                            + course_part.chars().count()
+                            + suffix.chars().count(),
                     );
                     let title = truncate(&item.title, avail);
                     let title_style = if is_sel {
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(Color::Gray)
                     };
                     let line = Line::from(vec![
-                        Span::styled(pointer, Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
-                        Span::styled(course_part, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            pointer,
+                            Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            course_part,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(title, title_style),
                         Span::styled(suffix, Style::default().fg(bucket_color)),
                     ]);
@@ -833,7 +1096,10 @@ fn build_list_rows(
         Tab::Attendance => {
             if attendance.is_empty() {
                 return vec![(
-                    Line::from(Span::styled(" · No attendance records loaded", Style::default().fg(Color::DarkGray))),
+                    Line::from(Span::styled(
+                        " · No attendance records loaded",
+                        Style::default().fg(Color::DarkGray),
+                    )),
                     false,
                 )];
             }
@@ -869,15 +1135,207 @@ fn build_list_rows(
                     );
                     let name = truncate(&rec.name, avail);
                     let name_style = if is_sel {
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(Color::Gray)
                     };
                     let line = Line::from(vec![
-                        Span::styled(pointer, Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
-                        Span::styled(code_part, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            pointer,
+                            Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            code_part,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(name, name_style),
                         Span::styled(stats, Style::default().fg(margin_color)),
+                    ]);
+                    (line, is_sel)
+                })
+                .collect()
+        }
+        Tab::Marks => {
+            let Some(report) = marks else {
+                return vec![(
+                    Line::from(Span::styled(
+                        " · Loading marks…",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    false,
+                )];
+            };
+            let entries: Vec<(&str, &str, &str, &str, &str)> = report
+                .rows
+                .iter()
+                .flat_map(|row| {
+                    row.values
+                        .iter()
+                        .enumerate()
+                        .filter_map(move |(idx, value)| {
+                            let value = value.as_deref()?;
+                            let course = report.courses.get(idx).map(String::as_str).unwrap_or("—");
+                            Some((
+                                course,
+                                row.exam.as_str(),
+                                row.period.as_str(),
+                                row.exam_type.as_str(),
+                                value,
+                            ))
+                        })
+                })
+                .collect();
+            if entries.is_empty() {
+                return vec![(
+                    Line::from(Span::styled(
+                        " · No published marks for this semester",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    false,
+                )];
+            }
+            let start = window_start(selected_idx, entries.len(), LIST_ROWS);
+            entries
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(LIST_ROWS)
+                .map(|(i, entry)| {
+                    let (course, exam, period, exam_type, value) = *entry;
+                    let is_sel = i == selected_idx;
+                    let pointer = if is_sel { " ▸ " } else { "   " };
+                    let course_part = format!("▤ {course} · ");
+                    let details = if exam_type.is_empty() {
+                        format!("{exam} ({period})")
+                    } else if period.is_empty() {
+                        format!("{exam} · {exam_type}")
+                    } else {
+                        format!("{exam} · {exam_type} ({period})")
+                    };
+                    let suffix = format!(" · {value}");
+                    let avail = width.saturating_sub(
+                        pointer.chars().count()
+                            + course_part.chars().count()
+                            + suffix.chars().count(),
+                    );
+                    let title = truncate(&details, avail);
+                    let title_style = if is_sel {
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+                    let value_color = if value == "NP" {
+                        Color::Yellow
+                    } else {
+                        Color::Green
+                    };
+                    let line = Line::from(vec![
+                        Span::styled(
+                            pointer,
+                            Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            course_part,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(title, title_style),
+                        Span::styled(
+                            suffix,
+                            Style::default()
+                                .fg(value_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]);
+                    (line, is_sel)
+                })
+                .collect()
+        }
+        Tab::Grades => {
+            let Some(report) = grades else {
+                return vec![(
+                    Line::from(Span::styled(
+                        " · Loading grades…",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    false,
+                )];
+            };
+            if report.grades.is_empty() {
+                return vec![(
+                    Line::from(Span::styled(
+                        " · No published grades for this semester",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    false,
+                )];
+            }
+            let start = window_start(selected_idx, report.grades.len(), LIST_ROWS);
+            report
+                .grades
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(LIST_ROWS)
+                .map(|(i, rec)| {
+                    let is_sel = i == selected_idx;
+                    let pointer = if is_sel { " ▸ " } else { "   " };
+                    let grade = if rec.grade.is_empty() {
+                        "—"
+                    } else {
+                        rec.grade.as_str()
+                    };
+                    let grade_part = format!("✎ {grade} ");
+                    let code_part = format!("{} · ", rec.code);
+                    let avail = width.saturating_sub(
+                        pointer.chars().count()
+                            + grade_part.chars().count()
+                            + code_part.chars().count(),
+                    );
+                    let name = truncate(&rec.name, avail);
+                    let name_style = if is_sel {
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+                    let grade_color = if grade == "F" || grade == "RA" {
+                        Color::Red
+                    } else {
+                        Color::Green
+                    };
+                    let line = Line::from(vec![
+                        Span::styled(
+                            pointer,
+                            Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            grade_part,
+                            Style::default()
+                                .fg(grade_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            code_part,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(name, name_style),
                     ]);
                     (line, is_sel)
                 })
@@ -918,7 +1376,9 @@ async fn worker_loop(
     msg_tx: mpsc::Sender<TuiMsg>,
 ) {
     let Ok(mut client) = AumsClient::new(config.clone()) else {
-        let _ = msg_tx.send(TuiMsg::Error("HTTP client init failed".into())).await;
+        let _ = msg_tx
+            .send(TuiMsg::Error("HTTP client init failed".into()))
+            .await;
         return;
     };
 
@@ -929,7 +1389,9 @@ async fn worker_loop(
                 config.base_url = base_url;
                 let _ = save_config(&config, config_path.as_deref());
                 let Ok(new_client) = AumsClient::new(config.clone()) else {
-                    let _ = msg_tx.send(TuiMsg::Error("HTTP client init failed".into())).await;
+                    let _ = msg_tx
+                        .send(TuiMsg::Error("HTTP client init failed".into()))
+                        .await;
                     continue;
                 };
                 client = new_client;
@@ -941,7 +1403,9 @@ async fn worker_loop(
                     }
                     fetch_and_send(&client, &config, tz, reuse_only, &msg_tx).await;
                 } else {
-                    let _ = msg_tx.send(TuiMsg::NeedLogin("press l to log in".into())).await;
+                    let _ = msg_tx
+                        .send(TuiMsg::NeedLogin("press l to log in".into()))
+                        .await;
                 }
             }
             WorkerCmd::Login {
@@ -1020,7 +1484,10 @@ async fn fetch_and_send(
         Ok(res) => res,
         Err(AumsError::PortalExpired) if !reuse_only => {
             if let Some(pw) = keyring_get_password(&config.username)
-                && client.login_with_retries(&config.username, &pw, 3).await.is_ok()
+                && client
+                    .login_with_retries(&config.username, &pw, 3)
+                    .await
+                    .is_ok()
             {
                 client.get_attendance(None).await.unwrap_or_default()
             } else {
@@ -1028,6 +1495,40 @@ async fn fetch_and_send(
             }
         }
         Err(_) => (String::new(), Vec::new()),
+    };
+
+    let marks = match client.get_marks().await {
+        Ok(report) => Some(report),
+        Err(AumsError::PortalExpired) if !reuse_only => {
+            if let Some(pw) = keyring_get_password(&config.username)
+                && client
+                    .login_with_retries(&config.username, &pw, 3)
+                    .await
+                    .is_ok()
+            {
+                client.get_marks().await.ok()
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
+
+    let grades = match client.get_grades().await {
+        Ok(report) => Some(report),
+        Err(AumsError::PortalExpired) if !reuse_only => {
+            if let Some(pw) = keyring_get_password(&config.username)
+                && client
+                    .login_with_retries(&config.username, &pw, 3)
+                    .await
+                    .is_ok()
+            {
+                client.get_grades().await.ok()
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
     };
 
     let cache = DashboardCache {
@@ -1039,6 +1540,8 @@ async fn fetch_and_send(
             .collect(),
         semester: semester.clone(),
         attendance: attendance.clone(),
+        marks: marks.clone(),
+        grades: grades.clone(),
     };
     let _ = save_dashboard_cache(&cache);
 
@@ -1049,6 +1552,8 @@ async fn fetch_and_send(
             late_ok,
             overdue,
             attendance,
+            marks: marks.map(Box::new),
+            grades: grades.map(Box::new),
             semester,
             synced_at,
         })
@@ -1060,7 +1565,11 @@ fn bucket_views(
     site_map: &HashMap<String, Site>,
     now: DateTime<Utc>,
     tz: Tz,
-) -> (Vec<AssignmentView>, Vec<AssignmentView>, Vec<AssignmentView>) {
+) -> (
+    Vec<AssignmentView>,
+    Vec<AssignmentView>,
+    Vec<AssignmentView>,
+) {
     let mut pending = Vec::new();
     let mut late_ok = Vec::new();
     let mut overdue = Vec::new();

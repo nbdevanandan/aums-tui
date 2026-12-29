@@ -42,8 +42,12 @@ pub fn current_state() -> ScheduleState {
         .unwrap_or_else(|| "17:30".to_string());
 
     let service_body = fs::read_to_string(dir.join(SERVICE_NAME)).unwrap_or_default();
-    let assignments = service_body.lines().any(|l| l.contains("--notify assignments"));
-    let attendance = service_body.lines().any(|l| l.contains("--notify attendance"));
+    let assignments = service_body
+        .lines()
+        .any(|l| l.contains("--notify assignments"));
+    let attendance = service_body
+        .lines()
+        .any(|l| l.contains("--notify attendance"));
 
     let enabled = Command::new("systemctl")
         .args(["--user", "is-enabled", "--quiet", TIMER_NAME])
@@ -56,8 +60,16 @@ pub fn current_state() -> ScheduleState {
     ScheduleState {
         enabled,
         time,
-        assignments: if service_body.is_empty() { true } else { assignments },
-        attendance: if service_body.is_empty() { true } else { attendance },
+        assignments: if service_body.is_empty() {
+            true
+        } else {
+            assignments
+        },
+        attendance: if service_body.is_empty() {
+            true
+        } else {
+            attendance
+        },
     }
 }
 
@@ -76,10 +88,14 @@ pub fn enable(time: &str, assignments: bool, attendance: bool) -> Result<()> {
 
     let mut exec_lines = String::new();
     if assignments {
-        exec_lines.push_str(&format!("ExecStart=\"{exe}\" --plain --notify assignments\n"));
+        exec_lines.push_str(&format!(
+            "ExecStart=\"{exe}\" --plain --notify assignments\n"
+        ));
     }
     if attendance {
-        exec_lines.push_str(&format!("ExecStart=\"{exe}\" --plain --notify attendance\n"));
+        exec_lines.push_str(&format!(
+            "ExecStart=\"{exe}\" --plain --notify attendance\n"
+        ));
     }
 
     let service = format!(

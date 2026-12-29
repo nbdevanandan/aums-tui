@@ -1,4 +1,5 @@
 use crate::attendance::{AttendanceRecord, overall_summary};
+use crate::grades::{GradesReport, MarksReport};
 use crate::models::{Assignment, AssignmentBucket, Site};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -138,14 +139,16 @@ pub fn print_attendance_table(
                 must_attend: r.must_attend(minimum),
             })
             .collect();
-        let overall = overall_summary(records).map(|o| serde_json::json!({
-            "classes": o.total.as_f64(),
-            "attended": o.attended.as_f64(),
-            "percent": o.percent().map(|p| (p * 100.0).round() / 100.0),
-            "below_minimum": o.is_below(minimum),
-            "can_miss": o.can_miss(minimum),
-            "must_attend": o.must_attend(minimum),
-        }));
+        let overall = overall_summary(records).map(|o| {
+            serde_json::json!({
+                "classes": o.total.as_f64(),
+                "attended": o.attended.as_f64(),
+                "percent": o.percent().map(|p| (p * 100.0).round() / 100.0),
+                "below_minimum": o.is_below(minimum),
+                "can_miss": o.can_miss(minimum),
+                "must_attend": o.must_attend(minimum),
+            })
+        });
         let payload = serde_json::json!({
             "semester": semester,
             "minimum": minimum,
@@ -156,15 +159,20 @@ pub fn print_attendance_table(
         return Ok(());
     }
 
-    let overall_line = overall_summary(records).map(|o| {
-        let pct = o.percent().map(|p| format!("{p:.1}%")).unwrap_or_else(|| "—".into());
-        format!(
-            " · Overall {}/{} ({pct}) · {}",
-            o.attended.format_compact(),
-            o.total.format_compact(),
-            o.margin_phrase(minimum)
-        )
-    }).unwrap_or_default();
+    let overall_line = overall_summary(records)
+        .map(|o| {
+            let pct = o
+                .percent()
+                .map(|p| format!("{p:.1}%"))
+                .unwrap_or_else(|| "—".into());
+            format!(
+                " · Overall {}/{} ({pct}) · {}",
+                o.attended.format_compact(),
+                o.total.format_compact(),
+                o.margin_phrase(minimum)
+            )
+        })
+        .unwrap_or_default();
 
     println!("AUMS · Semester {semester} · min {minimum}%{overall_line}");
     if records.is_empty() {
@@ -190,6 +198,61 @@ pub fn print_attendance_table(
             "{:<10} {:<6} {:>10} {:>8}  {:<22} {}",
             r.code, r.kind, att_tot, pct, margin, r.name
         );
+    }
+    Ok(())
+}
+
+pub fn print_marks_table(report: &MarksReport, as_json: bool) -> anyhow::Result<()> {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+        return Ok(());
+    }
+
+    println!("AUMS · Semester {} · marks", report.semester);
+    if report.rows.is_empty() {
+        println!("No published marks for this semester.");
+        return Ok(());
+    }
+    println!(
+        "{:<10} {:<26} {:<14} {:<10} MARK",
+        "COURSE", "EXAM", "PERIOD", "TYPE"
+    );
+    for row in &report.rows {
+        for (idx, value) in row.values.iter().enumerate() {
+            let Some(mark) = value else {
+                continue;
+            };
+            let course = report.courses.get(idx).map(String::as_str).unwrap_or("—");
+            println!(
+                "{:<10} {:<26} {:<14} {:<10} {}",
+                course, row.exam, row.period, row.exam_type, mark
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn print_grades_table(report: &GradesReport, as_json: bool) -> anyhow::Result<()> {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+        return Ok(());
+    }
+
+    let mut summary = format!("AUMS · Semester {} · grades", report.semester);
+    if let Some(sgpa) = &report.sgpa {
+        summary.push_str(&format!(" · SGPA {sgpa}"));
+    }
+    if let Some(cgpa) = &report.cgpa {
+        summary.push_str(&format!(" · CGPA {cgpa}"));
+    }
+    println!("{summary}");
+    if report.grades.is_empty() {
+        println!("No grades published for this semester.");
+        return Ok(());
+    }
+    println!("{:<8} {:<12} NAME", "GRADE", "CODE");
+    for record in &report.grades {
+        println!("{:<8} {:<12} {}", record.grade, record.code, record.name);
     }
     Ok(())
 }
@@ -244,7 +307,10 @@ pub fn notify_assignments(
     );
     let mut lines = Vec::new();
     for a in pending.iter().chain(late.iter()).take(4) {
-        let code = site_map.get(&a.site_id).map(Site::code).unwrap_or(&a.site_id);
+        let code = site_map
+            .get(&a.site_id)
+            .map(Site::code)
+            .unwrap_or(&a.site_id);
         lines.push(format!("• {code}: {} ({})", a.title, a.time_to_submit(now)));
     }
     let urgency = if !overdue.is_empty() || !late.is_empty() {
@@ -265,17 +331,30 @@ pub fn notify_attendance(semester: &str, records: &[AttendanceRecord], minimum: 
     let title = if low.is_empty() {
         format!("AUMS Attendance (S{semester}): All >= {minimum}%")
     } else {
-        format!("AUMS Attendance Alert (S{semester}): {} below {minimum}%", low.len())
+        format!(
+            "AUMS Attendance Alert (S{semester}): {} below {minimum}%",
+            low.len()
+        )
     };
 
     let mut lines = Vec::new();
     if let Some(o) = overall {
-        let pct = o.percent().map(|p| format!("{p:.1}%")).unwrap_or_else(|| "—".into());
+        let pct = o
+            .percent()
+            .map(|p| format!("{p:.1}%"))
+            .unwrap_or_else(|| "—".into());
         lines.push(format!("Overall: {pct} ({})", o.margin_phrase(minimum)));
     }
     for r in low.iter().take(4) {
-        let pct = r.percent().map(|p| format!("{p:.1}%")).unwrap_or_else(|| "—".into());
-        lines.push(format!("• {} ({pct}): {}", r.code, r.margin_phrase(minimum)));
+        let pct = r
+            .percent()
+            .map(|p| format!("{p:.1}%"))
+            .unwrap_or_else(|| "—".into());
+        lines.push(format!(
+            "• {} ({pct}): {}",
+            r.code,
+            r.margin_phrase(minimum)
+        ));
     }
 
     let urgency = if low.is_empty() { "normal" } else { "critical" };

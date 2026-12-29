@@ -392,7 +392,11 @@ pub fn filter_assignments(
 mod tests {
     use super::*;
 
-    fn sample_assignment(status: &str, due_offset_hours: i64, close_offset_hours: Option<i64>) -> Assignment {
+    fn sample_assignment(
+        status: &str,
+        due_offset_hours: i64,
+        close_offset_hours: Option<i64>,
+    ) -> Assignment {
         let now = Utc::now();
         Assignment {
             id: "a1".into(),

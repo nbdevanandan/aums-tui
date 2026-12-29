@@ -6,6 +6,10 @@ use crate::config::{
     load_sites_cache, load_submission_statuses, load_tool_urls, save_session_cookies,
     save_sites_cache, save_submission_statuses, save_tool_urls,
 };
+use crate::grades::{
+    ACTION_FIELD as REPORT_ACTION_FIELD, GradesReport, MarksReport, ReportForm, STEP_FIELD,
+    current_semester, parse_grades, parse_marks, parse_report_form,
+};
 use crate::models::{Assignment, AssignmentFilter, Site, filter_assignments, is_submitted_status};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -24,6 +28,11 @@ use tracing::{debug, warn};
 
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
     (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const MARKS_INIT_ACTION: &str = "UMS-EVAL_STUDMARKVIEW_INIT_SCREEN";
+const MARKS_SELECT_ACTION: &str = "UMS-EVAL_STUDMARKVIEW_SELSEM_SCREEN";
+const GRADES_INIT_ACTION: &str = "UMS-EVAL_STUDPERFORMSURVEY_INIT_SCREEN";
+const GRADES_SELECT_ACTION: &str = "UMS-EVAL_STUDPERFORMSURVEY_CHANGESEM_SCREEN";
 
 #[derive(Debug, Error)]
 pub enum AumsError {
@@ -91,7 +100,11 @@ fn extract_login_form(html: &str, page_url: &str) -> Result<LoginForm> {
         let Some(name) = inp.value().attr("name") else {
             continue;
         };
-        let kind = inp.value().attr("type").unwrap_or("text").to_ascii_lowercase();
+        let kind = inp
+            .value()
+            .attr("type")
+            .unwrap_or("text")
+            .to_ascii_lowercase();
         if (kind == "checkbox" || kind == "radio") && inp.value().attr("checked").is_none() {
             continue;
         }
@@ -127,9 +140,7 @@ fn extract_authorized_token(html: &str) -> Option<String> {
 
 fn assignment_id_from_href(href: &str) -> Option<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"/assignment/(?:a|s)/([^/]+)/([^/?#]+)").unwrap()
-    });
+    let re = RE.get_or_init(|| Regex::new(r"/assignment/(?:a|s)/([^/]+)/([^/?#]+)").unwrap());
 
     if let Ok(parsed) = Url::parse(href) {
         let mut candidates = vec![parsed.path().to_string()];
@@ -570,7 +581,9 @@ impl AumsClient {
             .get("assignment_collection")
             .and_then(|v| v.as_array())
             .ok_or_else(|| {
-                AumsError::General("Unexpected response from /direct/assignment/my.json".to_string())
+                AumsError::General(
+                    "Unexpected response from /direct/assignment/my.json".to_string(),
+                )
             })?;
         Ok(items.iter().map(Assignment::from_json).collect())
     }
@@ -662,7 +675,10 @@ impl AumsClient {
     }
 
     async fn statuses_from_tool(&self, url: &str) -> Option<(HashMap<String, String>, String)> {
-        let resp = self.request_with_retry(Method::GET, url, |r| r).await.ok()?;
+        let resp = self
+            .request_with_retry(Method::GET, url, |r| r)
+            .await
+            .ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -703,7 +719,11 @@ impl AumsClient {
             let a_sel = Selector::parse("a[href]").unwrap();
             let mut out = Vec::new();
             for anchor in doc.select(&a_sel) {
-                let text = anchor.text().collect::<String>().trim().to_ascii_lowercase();
+                let text = anchor
+                    .text()
+                    .collect::<String>()
+                    .trim()
+                    .to_ascii_lowercase();
                 if !text.starts_with("assignment") {
                     continue;
                 }
@@ -762,20 +782,19 @@ impl AumsClient {
         let mut tool_urls = load_tool_urls();
         let mut cached = load_submission_statuses();
 
-        let fetched: Vec<(String, Option<ToolStatuses>)> =
-            stream::iter(site_ids)
-                .map(|site_id| {
-                    let cached_url = tool_urls.get(&site_id).cloned();
-                    async move {
-                        let res = self
-                            .get_assignment_statuses(&site_id, cached_url.as_deref())
-                            .await;
-                        (site_id, res)
-                    }
-                })
-                .buffer_unordered(3)
-                .collect()
-                .await;
+        let fetched: Vec<(String, Option<ToolStatuses>)> = stream::iter(site_ids)
+            .map(|site_id| {
+                let cached_url = tool_urls.get(&site_id).cloned();
+                async move {
+                    let res = self
+                        .get_assignment_statuses(&site_id, cached_url.as_deref())
+                        .await;
+                    (site_id, res)
+                }
+            })
+            .buffer_unordered(3)
+            .collect()
+            .await;
 
         let now_ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -918,6 +937,103 @@ impl AumsClient {
         ))
     }
 
+    async fn fetch_report_page(
+        &self,
+        url: &str,
+        init_action: &str,
+    ) -> Result<(String, ReportForm)> {
+        let service_url = self.config.service_url();
+        let page = self
+            .request_with_retry(Method::GET, url, |r| {
+                r.query(&[("action", init_action), ("isMenu", "true")])
+                    .header(REFERER, &service_url)
+            })
+            .await?;
+        if !page.status().is_success() {
+            return Err(AumsError::PortalExpired);
+        }
+        let page_url = page.url().to_string();
+        let page_html = page.text().await.unwrap_or_default();
+        let Some(form) = parse_report_form(&page_html) else {
+            return Err(AumsError::PortalExpired);
+        };
+        Ok((page_url, form))
+    }
+
+    async fn post_report_form(
+        &self,
+        page_url: &str,
+        form: &ReportForm,
+        select_value: &str,
+        select_action: &str,
+    ) -> Result<String> {
+        let mut post_data = form.fields.clone();
+        post_data.insert(STEP_FIELD.to_string(), select_value.to_string());
+        post_data.insert(REPORT_ACTION_FIELD.to_string(), select_action.to_string());
+        let resp = self
+            .request_with_retry(Method::POST, page_url, |r| {
+                r.header(REFERER, page_url).form(&post_data)
+            })
+            .await?;
+        let status = resp.status();
+        let html = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(AumsError::General(format!(
+                "AUMS report request failed (HTTP {status})"
+            )));
+        }
+        Ok(html)
+    }
+
+    pub async fn get_marks(&self) -> Result<MarksReport> {
+        let url = self.config.marks_url();
+        let (page_url, form) = self.fetch_report_page(&url, MARKS_INIT_ACTION).await?;
+        let (label, value) = current_semester(&form.semesters).ok_or_else(|| {
+            AumsError::General("No semester options found in AUMS marks page".to_string())
+        })?;
+        let html = self
+            .post_report_form(&page_url, &form, &value, MARKS_SELECT_ACTION)
+            .await?;
+        let mut report = parse_marks(&html).ok_or_else(|| {
+            AumsError::General("Could not read marks table from AUMS".to_string())
+        })?;
+        report.semester = label;
+        Ok(report)
+    }
+
+    pub async fn get_grades(&self) -> Result<GradesReport> {
+        // The marks selector stops at the current term; the grades selector also
+        // lists future terms, so use the marks page to identify the current one.
+        let marks_url = self.config.marks_url();
+        let (_, marks_form) = self
+            .fetch_report_page(&marks_url, MARKS_INIT_ACTION)
+            .await?;
+        let (current_label, _) = current_semester(&marks_form.semesters).ok_or_else(|| {
+            AumsError::General("No semester options found in AUMS marks page".to_string())
+        })?;
+
+        let url = self.config.grades_url();
+        let (page_url, form) = self.fetch_report_page(&url, GRADES_INIT_ACTION).await?;
+        let Some((label, value)) = form
+            .semesters
+            .iter()
+            .find(|(label, _)| label == &current_label)
+            .cloned()
+        else {
+            return Err(AumsError::General(format!(
+                "Current semester {current_label} not offered on AUMS grades page"
+            )));
+        };
+        let html = self
+            .post_report_form(&page_url, &form, &value, GRADES_SELECT_ACTION)
+            .await?;
+        let mut report = parse_grades(&html).ok_or_else(|| {
+            AumsError::General("Could not read grades table from AUMS".to_string())
+        })?;
+        report.semester = label;
+        Ok(report)
+    }
+
     pub async fn fetch_assignments_enriched(
         &self,
         now: DateTime<Utc>,
@@ -943,7 +1059,8 @@ impl AumsClient {
             &site_map,
         );
         let candidate_ids: HashSet<String> = candidates.iter().map(|a| a.id.clone()).collect();
-        self.apply_submission_statuses(&mut parsed, &candidate_ids).await;
+        self.apply_submission_statuses(&mut parsed, &candidate_ids)
+            .await;
 
         let selected = filter_assignments(
             &parsed,

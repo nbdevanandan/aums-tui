@@ -46,7 +46,11 @@ impl Frac {
             };
             let digits = frac.trim();
             let scale = 10_i64.pow(digits.len() as u32);
-            let frac_val: i64 = if digits.is_empty() { 0 } else { digits.parse()? };
+            let frac_val: i64 = if digits.is_empty() {
+                0
+            } else {
+                digits.parse()?
+            };
             let combined = whole_abs * scale + frac_val;
             return Self::new(if neg { -combined } else { combined }, scale);
         }
@@ -226,7 +230,11 @@ pub fn parse_attendance_form(html: &str) -> Option<AttendanceForm> {
         let Some(name) = inp.value().attr("name") else {
             continue;
         };
-        let kind = inp.value().attr("type").unwrap_or("text").to_ascii_lowercase();
+        let kind = inp
+            .value()
+            .attr("type")
+            .unwrap_or("text")
+            .to_ascii_lowercase();
         if kind == "text" || kind == "hidden" {
             fields.insert(
                 name.to_string(),

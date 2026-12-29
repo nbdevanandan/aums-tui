@@ -1,12 +1,13 @@
 use crate::attendance::AttendanceRecord;
+use crate::grades::{GradesReport, MarksReport};
 use crate::models::Assignment;
 use anyhow::{Context, Result};
 use keyring::Entry;
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use reqwest::Url;
 
 pub const APP_NAME: &str = "aums-cli";
 pub const KEYRING_SERVICE: &str = "aums-cli";
@@ -101,7 +102,21 @@ impl Config {
     }
 
     pub fn attendance_url(&self) -> String {
-        format!("{}/aums/Jsp/Attendance/AttendanceReportStudent.jsp", self.root())
+        format!(
+            "{}/aums/Jsp/Attendance/AttendanceReportStudent.jsp",
+            self.root()
+        )
+    }
+
+    pub fn marks_url(&self) -> String {
+        format!("{}/aums/Jsp/Marks/ViewPublishedMark.jsp", self.root())
+    }
+
+    pub fn grades_url(&self) -> String {
+        format!(
+            "{}/aums/Jsp/StudentGrade/StudentPerformanceWithSurvey.jsp",
+            self.root()
+        )
     }
 
     pub fn sites_url(&self) -> String {
@@ -196,8 +211,8 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
     }
     let raw = fs::read_to_string(&target)
         .with_context(|| format!("could not read {}", target.display()))?;
-    let cfg: Config = toml::from_str(&raw)
-        .with_context(|| format!("invalid TOML in {}", target.display()))?;
+    let cfg: Config =
+        toml::from_str(&raw).with_context(|| format!("invalid TOML in {}", target.display()))?;
     anyhow::ensure!(cfg.lookahead_days >= 0, "lookahead_days must be >= 0");
     anyhow::ensure!(
         cfg.min_attendance <= 100,
@@ -209,10 +224,7 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
 pub fn save_config(cfg: &Config, path: Option<&Path>) -> Result<PathBuf> {
     ensure_dirs()?;
     let target = path.map(PathBuf::from).unwrap_or_else(default_config_path);
-    let body = format!(
-        "# aums-cli configuration\n{}",
-        toml::to_string_pretty(cfg)?
-    );
+    let body = format!("# aums-cli configuration\n{}", toml::to_string_pretty(cfg)?);
     write_private_file(&target, &body)?;
     Ok(target)
 }
@@ -244,8 +256,7 @@ pub fn keyring_has_password(username: &str) -> bool {
 
 pub fn keyring_save_password(username: &str, password: &str) -> Result<()> {
     anyhow::ensure!(!username.is_empty(), "username is not set");
-    let entry = Entry::new(KEYRING_SERVICE, username)
-        .context("failed to open OS keyring entry")?;
+    let entry = Entry::new(KEYRING_SERVICE, username).context("failed to open OS keyring entry")?;
     entry
         .set_password(password)
         .context("failed to store password in OS keyring")?;
@@ -385,9 +396,7 @@ pub fn load_submission_statuses() -> HashMap<String, CachedSubmissionStatus> {
         .unwrap_or_default()
 }
 
-pub fn save_submission_statuses(
-    statuses: &HashMap<String, CachedSubmissionStatus>,
-) -> Result<()> {
+pub fn save_submission_statuses(statuses: &HashMap<String, CachedSubmissionStatus>) -> Result<()> {
     ensure_dirs()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -410,6 +419,10 @@ pub struct DashboardCache {
     pub sites: HashMap<String, CachedSite>,
     pub semester: String,
     pub attendance: Vec<AttendanceRecord>,
+    #[serde(default)]
+    pub marks: Option<MarksReport>,
+    #[serde(default)]
+    pub grades: Option<GradesReport>,
 }
 
 pub fn load_dashboard_cache() -> Option<DashboardCache> {
