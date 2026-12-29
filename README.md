@@ -1,4 +1,4 @@
-# aums-cli
+# aums-tui
 
 Fast Rust CLI & 9-line inline interactive TUI for Amrita University AUMS (CAS + Sakai).
 
