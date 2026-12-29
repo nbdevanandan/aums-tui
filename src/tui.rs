@@ -254,7 +254,6 @@ pub async fn run_inline_tui(
                             &attendance,
                             config.min_attendance,
                             indices[active_tab as usize],
-                            &config.campus,
                             width,
                         )
                     }
@@ -625,7 +624,6 @@ fn build_summary_line(
     attendance: &[AttendanceRecord],
     min_att: u32,
     selected_idx: usize,
-    campus: &str,
     width: usize,
 ) -> Line<'static> {
     if active == Tab::Attendance {
@@ -656,7 +654,7 @@ fn build_summary_line(
             ));
         }
         return Line::from(Span::styled(
-            format!(" Attendance summary · {campus}"),
+            " Attendance summary",
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -674,7 +672,7 @@ fn build_summary_line(
         String::new()
     };
     Line::from(Span::styled(
-        truncate(&format!(" {label}{pos} · {campus}"), width),
+        truncate(&format!(" {label}{pos}"), width),
         Style::default().fg(Color::Gray),
     ))
 }

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const SERVICE_NAME: &str = "aums-notify.service";
 const TIMER_NAME: &str = "aums-notify.timer";
@@ -20,6 +20,13 @@ fn systemd_user_dir() -> PathBuf {
 
 pub fn current_state() -> ScheduleState {
     let timer_path = systemd_user_dir().join(TIMER_NAME);
+    if !timer_path.exists() {
+        return ScheduleState {
+            enabled: false,
+            time: "17:30".to_string(),
+        };
+    }
+
     let time = fs::read_to_string(&timer_path)
         .ok()
         .and_then(|body| {
@@ -31,6 +38,8 @@ pub fn current_state() -> ScheduleState {
 
     let enabled = Command::new("systemctl")
         .args(["--user", "is-enabled", "--quiet", TIMER_NAME])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -64,23 +73,33 @@ pub fn enable(time: &str) -> Result<()> {
 
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
-    let status = Command::new("systemctl")
+    let out = Command::new("systemctl")
         .args(["--user", "enable", "--now", TIMER_NAME])
-        .status()?;
-    anyhow::ensure!(status.success(), "systemctl enable failed");
+        .output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "systemctl enable failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
     Ok(())
 }
 
 pub fn disable() -> Result<()> {
     let _ = Command::new("systemctl")
         .args(["--user", "disable", "--now", TIMER_NAME])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
     let dir = systemd_user_dir();
     let _ = fs::remove_file(dir.join(SERVICE_NAME));
     let _ = fs::remove_file(dir.join(TIMER_NAME));
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
     Ok(())
 }
