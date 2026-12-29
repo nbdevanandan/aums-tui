@@ -45,3 +45,5 @@ aums -h                      # Print command help
 ```bash
 cargo install --path .
 ```
+
+Tagged versions are built for Linux x86_64, macOS arm64, and Windows x86_64. Download the matching archive and checksum file from the repository's GitHub Releases page.
