@@ -35,6 +35,7 @@ pub enum Tab {
     LateAllowed,
     Overdue,
     Attendance,
+    Schedule,
 }
 
 impl Tab {
@@ -43,16 +44,18 @@ impl Tab {
             Self::Pending => Self::LateAllowed,
             Self::LateAllowed => Self::Overdue,
             Self::Overdue => Self::Attendance,
-            Self::Attendance => Self::Pending,
+            Self::Attendance => Self::Schedule,
+            Self::Schedule => Self::Pending,
         }
     }
 
     fn prev(self) -> Self {
         match self {
-            Self::Pending => Self::Attendance,
+            Self::Pending => Self::Schedule,
             Self::LateAllowed => Self::Pending,
             Self::Overdue => Self::LateAllowed,
             Self::Attendance => Self::Overdue,
+            Self::Schedule => Self::Attendance,
         }
     }
 }
@@ -158,7 +161,7 @@ pub async fn run_inline_tui(
     let _ = cmd_tx.send(WorkerCmd::Refresh).await;
 
     let mut active_tab = initial_tab;
-    let mut indices = [0usize; 4];
+    let mut indices = [0usize; 5];
     let mut pending: Vec<AssignmentView> = Vec::new();
     let mut late_ok: Vec<AssignmentView> = Vec::new();
     let mut overdue: Vec<AssignmentView> = Vec::new();
@@ -192,7 +195,7 @@ pub async fn run_inline_tui(
             ])
             .split(area);
 
-            // Row 0: Tabs + Schedule badge + Sync Status
+            // Row 0: Tabs + Sync Status
             frame.render_widget(
                 Paragraph::new(build_tab_line(
                     active_tab,
@@ -270,6 +273,7 @@ pub async fn run_inline_tui(
                 &late_ok,
                 &overdue,
                 &attendance,
+                &sched,
                 config.min_attendance,
                 width,
             );
@@ -290,11 +294,13 @@ pub async fn run_inline_tui(
             let hint = match &input_mode {
                 InputMode::Normal => {
                     if error_line.is_some() {
-                        " r retry · l login · c campus · s schedule · q quit"
+                        " r retry · l login · c campus · q quit"
+                    } else if active_tab == Tab::Schedule {
+                        " ←→ tab · ↑↓ select · enter toggle/edit · q quit"
                     } else if cur_len > 1 {
-                        " ←→ tab · ↑↓ select · r sync · s schedule · c campus · l login · q quit"
+                        " ←→ tab · ↑↓ select · r sync · c campus · l login · q quit"
                     } else {
-                        " ←→ tab · r sync · s schedule · c campus · l login · q quit"
+                        " ←→ tab · r sync · c campus · l login · q quit"
                     }
                 }
                 InputMode::Schedule { .. } => " enter enable/save · d disable · esc cancel",
@@ -473,6 +479,28 @@ pub async fn run_inline_tui(
                         KeyCode::Char('2') => active_tab = Tab::LateAllowed,
                         KeyCode::Char('3') => active_tab = Tab::Overdue,
                         KeyCode::Char('4') => active_tab = Tab::Attendance,
+                        KeyCode::Char('5') => active_tab = Tab::Schedule,
+                        KeyCode::Enter if active_tab == Tab::Schedule => {
+                            error_line = None;
+                            if indices[Tab::Schedule as usize] == 0 {
+                                if sched.enabled {
+                                    if let Err(e) = schedule::disable() {
+                                        error_line = Some(e.to_string());
+                                    } else {
+                                        sched.enabled = false;
+                                    }
+                                } else if let Err(e) = schedule::enable(&sched.time) {
+                                    error_line = Some(e.to_string());
+                                } else {
+                                    sched = schedule::current_state();
+                                }
+                            } else {
+                                input_mode = InputMode::Schedule {
+                                    buf: sched.time.clone(),
+                                    enabled: sched.enabled,
+                                };
+                            }
+                        }
                         KeyCode::Down | KeyCode::Char('j') => {
                             let len = active_len(active_tab, &pending, &late_ok, &overdue, &attendance);
                             if len > 0 {
@@ -491,14 +519,6 @@ pub async fn run_inline_tui(
                             error_line = None;
                             status_badge = "◌ syncing".to_string();
                             let _ = cmd_tx.send(WorkerCmd::Refresh).await;
-                        }
-                        KeyCode::Char('s') => {
-                            error_line = None;
-                            sched = schedule::current_state();
-                            input_mode = InputMode::Schedule {
-                                buf: sched.time.clone(),
-                                enabled: sched.enabled,
-                            };
                         }
                         KeyCode::Char('c') => {
                             error_line = None;
@@ -536,11 +556,12 @@ fn active_len(
         Tab::LateAllowed => late_ok.len(),
         Tab::Overdue => overdue.len(),
         Tab::Attendance => attendance.len(),
+        Tab::Schedule => 2,
     }
 }
 
-fn clamp_indices(indices: &mut [usize; 4], p: usize, l: usize, o: usize, a: usize) {
-    for (idx, len) in indices.iter_mut().zip([p, l, o, a]) {
+fn clamp_indices(indices: &mut [usize; 5], p: usize, l: usize, o: usize, a: usize) {
+    for (idx, len) in indices.iter_mut().zip([p, l, o, a, 2]) {
         *idx = if len == 0 { 0 } else { (*idx).min(len - 1) };
     }
 }
@@ -571,11 +592,18 @@ fn build_tab_line(
         }
     };
 
+    let sched_label = if sched.enabled {
+        format!("⏰ {}", sched.time)
+    } else {
+        "⏰ Schedule".to_string()
+    };
+
     let items = [
         (Tab::Pending, tab_text("✦", "Pending", p, active == Tab::Pending), Color::Green),
         (Tab::LateAllowed, tab_text("◷", "Late OK", l, active == Tab::LateAllowed), Color::Yellow),
         (Tab::Overdue, tab_text("✕", "Overdue", o, active == Tab::Overdue), Color::Red),
         (Tab::Attendance, att_label, Color::Cyan),
+        (Tab::Schedule, sched_label, Color::Magenta),
     ];
 
     let mut spans = vec![Span::raw(" ")];
@@ -591,18 +619,9 @@ fn build_tab_line(
         spans.push(Span::raw("  "));
     }
 
-    let sched_badge = if sched.enabled {
-        format!("⏰ {}  ", sched.time)
-    } else {
-        String::new()
-    };
-
-    let right_len = sched_badge.chars().count() + status_badge.chars().count() + 1;
+    let right_len = status_badge.chars().count() + 1;
     if width > used + right_len {
         spans.push(Span::raw(" ".repeat(width - used - right_len)));
-    }
-    if !sched_badge.is_empty() {
-        spans.push(Span::styled(sched_badge, Style::default().fg(Color::Cyan)));
     }
     let badge_color = if status_badge.starts_with('●') {
         Color::Green
@@ -664,9 +683,10 @@ fn build_summary_line(
         Tab::Pending => "Upcoming & open assignments",
         Tab::LateAllowed => "Past due · late submission still accepted",
         Tab::Overdue => "Past due · closed",
+        Tab::Schedule => "Daily desktop notifications (assignments + attendance)",
         Tab::Attendance => unreachable!(),
     };
-    let pos = if len > 0 {
+    let pos = if len > 0 && active != Tab::Schedule {
         format!(" · {}/{len}", selected_idx + 1)
     } else {
         String::new()
@@ -685,16 +705,47 @@ fn build_list_rows(
     late_ok: &[AssignmentView],
     overdue: &[AssignmentView],
     attendance: &[AttendanceRecord],
+    sched: &ScheduleState,
     min_att: u32,
     width: usize,
 ) -> Vec<(Line<'static>, bool)> {
     match active {
+        Tab::Schedule => {
+            let sel0 = selected_idx == 0;
+            let sel1 = selected_idx == 1;
+            let status_val = if sched.enabled { "enabled" } else { "disabled" };
+            let status_color = if sched.enabled { Color::Green } else { Color::Yellow };
+
+            let row0 = Line::from(vec![
+                Span::styled(
+                    if sel0 { " ▸ " } else { "   " },
+                    Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("⏰ Timer status · ", Style::default().fg(Color::Gray)),
+                Span::styled(status_val, Style::default().fg(status_color).add_modifier(Modifier::BOLD)),
+                Span::styled(" (press enter to toggle)", Style::default().fg(Color::DarkGray)),
+            ]);
+            let row1 = Line::from(vec![
+                Span::styled(
+                    if sel1 { " ▸ " } else { "   " },
+                    Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("◷ Daily time   · ", Style::default().fg(Color::Gray)),
+                Span::styled(sched.time.clone(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(" (press enter to edit)", Style::default().fg(Color::DarkGray)),
+            ]);
+            let row2 = Line::from(Span::styled(
+                "   • Sends notify-send alerts for pending/late work and attendance",
+                Style::default().fg(Color::DarkGray),
+            ));
+            vec![(row0, sel0), (row1, sel1), (row2, false)]
+        }
         Tab::Pending | Tab::LateAllowed | Tab::Overdue => {
             let list = match active {
                 Tab::Pending => pending,
                 Tab::LateAllowed => late_ok,
                 Tab::Overdue => overdue,
-                Tab::Attendance => unreachable!(),
+                Tab::Attendance | Tab::Schedule => unreachable!(),
             };
             if list.is_empty() {
                 let (msg, color) = match active {
