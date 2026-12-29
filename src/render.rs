@@ -1,0 +1,208 @@
+use crate::attendance::AttendanceRecord;
+use crate::models::{Assignment, AssignmentBucket, Site};
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+use serde::Serialize;
+use std::collections::HashMap;
+
+#[derive(Serialize)]
+struct JsonAssignment<'a> {
+    id: &'a str,
+    course: String,
+    course_code: &'a str,
+    course_id: &'a str,
+    title: &'a str,
+    bucket: AssignmentBucket,
+    time_to_submit: String,
+    status: &'a str,
+    due_local: Option<String>,
+    close_local: Option<String>,
+    submission_status: Option<&'a str>,
+    submission_status_known: bool,
+    submitted: bool,
+}
+
+pub fn print_assignments_table(
+    assignments: &[Assignment],
+    site_map: &HashMap<String, Site>,
+    now: DateTime<Utc>,
+    tz: Tz,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    if as_json {
+        let items: Vec<JsonAssignment> = assignments
+            .iter()
+            .map(|a| {
+                let site = site_map.get(&a.site_id);
+                JsonAssignment {
+                    id: &a.id,
+                    course: site.map(Site::display).unwrap_or_else(|| a.site_id.clone()),
+                    course_code: site.map(Site::code).unwrap_or(&a.site_id),
+                    course_id: &a.site_id,
+                    title: &a.title,
+                    bucket: a.bucket(now),
+                    time_to_submit: a.time_to_submit(now),
+                    status: &a.status,
+                    due_local: a.due_local(tz).map(|d| d.to_rfc3339()),
+                    close_local: a.close_at.map(|d| d.with_timezone(&tz).to_rfc3339()),
+                    submission_status: a.submission_status.as_deref(),
+                    submission_status_known: a.submission_status_known,
+                    submitted: a.submitted,
+                }
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+        return Ok(());
+    }
+
+    if assignments.is_empty() {
+        println!("AUMS · All clear — no matching assignments.");
+        return Ok(());
+    }
+
+    let pending = assignments
+        .iter()
+        .filter(|a| a.bucket(now) == AssignmentBucket::Pending)
+        .count();
+    let late = assignments
+        .iter()
+        .filter(|a| a.bucket(now) == AssignmentBucket::LateAllowed)
+        .count();
+    let overdue = assignments
+        .iter()
+        .filter(|a| a.bucket(now) == AssignmentBucket::Overdue)
+        .count();
+
+    println!(
+        "AUMS · {} pending · {} late-ok · {} overdue",
+        pending, late, overdue
+    );
+    println!(
+        "{:<10} {:<15} {:<10} {:<18} ASSIGNMENT",
+        "BUCKET", "DUE", "COURSE", "TIME TO SUBMIT"
+    );
+    for a in assignments {
+        let bucket = a.bucket(now).label();
+        let due_str = a
+            .due_local(tz)
+            .map(|d| d.format("%d %b %H:%M").to_string())
+            .unwrap_or_else(|| "—".to_string());
+        let course = site_map
+            .get(&a.site_id)
+            .map(Site::code)
+            .unwrap_or(&a.site_id);
+        let tts = a.time_to_submit(now);
+        println!(
+            "{:<10} {:<15} {:<10} {:<18} {}",
+            bucket, due_str, course, tts, a.title
+        );
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct JsonAttendance<'a> {
+    course: &'a str,
+    name: &'a str,
+    kind: &'a str,
+    period: &'a str,
+    classes: f64,
+    attended: f64,
+    percent: Option<f64>,
+    counted: bool,
+    below_minimum: bool,
+    can_miss: Option<i64>,
+    must_attend: Option<i64>,
+}
+
+pub fn print_attendance_table(
+    semester: &str,
+    records: &[AttendanceRecord],
+    minimum: u32,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    if as_json {
+        let items: Vec<JsonAttendance> = records
+            .iter()
+            .map(|r| JsonAttendance {
+                course: &r.code,
+                name: &r.name,
+                kind: &r.kind,
+                period: &r.period,
+                classes: r.total.as_f64(),
+                attended: r.attended.as_f64(),
+                percent: r.percent().map(|p| (p * 100.0).round() / 100.0),
+                counted: r.counted(),
+                below_minimum: r.is_below(minimum),
+                can_miss: r.can_miss(minimum),
+                must_attend: r.must_attend(minimum),
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "semester": semester,
+            "minimum": minimum,
+            "attendance": items,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!("AUMS · Semester {semester} · min {minimum}%");
+    if records.is_empty() {
+        println!("No attendance records.");
+        return Ok(());
+    }
+    println!(
+        "{:<10} {:<6} {:>10} {:>8}  {:<14} NAME",
+        "COURSE", "TYPE", "ATT/TOT", "PCT", "MARGIN"
+    );
+    for r in records {
+        let att_tot = format!(
+            "{}/{}",
+            r.attended.format_compact(),
+            r.total.format_compact()
+        );
+        let pct = r
+            .percent()
+            .map(|p| format!("{p:.1}%"))
+            .unwrap_or_else(|| "—".to_string());
+        let margin = if !r.counted() {
+            "not counted".to_string()
+        } else if r.is_below(minimum) {
+            match r.must_attend(minimum) {
+                Some(n) => format!("must attend {n}"),
+                None => "unreachable".to_string(),
+            }
+        } else {
+            match r.can_miss(minimum) {
+                Some(n) => format!("can miss {n}"),
+                None => "ok".to_string(),
+            }
+        };
+        println!(
+            "{:<10} {:<6} {:>10} {:>8}  {:<14} {}",
+            r.code, r.kind, att_tot, pct, margin, r.name
+        );
+    }
+    Ok(())
+}
+
+pub fn print_courses_table(site_map: &HashMap<String, Site>, assignments: &[Assignment]) {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for a in assignments {
+        *counts.entry(a.site_id.as_str()).or_default() += 1;
+    }
+    let mut sites: Vec<&Site> = site_map.values().collect();
+    sites.sort_by_key(|s| s.code().to_ascii_lowercase());
+    println!("AUMS · {} courses", sites.len());
+    println!("{:<12} {:>11}  SECTION", "CODE", "ASSIGNMENTS");
+    for s in sites {
+        let cnt = counts.get(s.id.as_str()).copied().unwrap_or(0);
+        let section = if s.short_description.is_empty() || s.short_description == s.title {
+            "—"
+        } else {
+            &s.short_description
+        };
+        println!("{:<12} {:>11}  {}", s.code(), cnt, section);
+    }
+}
