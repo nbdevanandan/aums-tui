@@ -1,8 +1,8 @@
 [package]
-name = "aums-cli"
+name = "aums-tui"
 version = "0.1.0"
 edition = "2024"
-description = "Fast Rust CLI and 3-line inline TUI for Amrita University AUMS (CAS + Sakai)"
+description = "Fast Rust CLI and 9-line inline TUI for Amrita University AUMS (CAS + Sakai)"
 
 [[bin]]
 name = "aums"

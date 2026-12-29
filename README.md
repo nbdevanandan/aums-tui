@@ -1,30 +1,44 @@
 # aums-tui
 
-Fast Rust CLI & 9-line inline interactive TUI for Amrita University AUMS (CAS + Sakai).
+Fast Rust CLI and 9-line inline interactive TUI for Amrita University AUMS (CAS + Sakai).
 
 ## Features
+
 - **9-line inline TUI** (`ratatui` `Viewport::Inline(9)`): renders directly below the cursor without taking over the screen.
-- **Assignment segregation**: `Pending`, `Late OK` (past due, late submission still allowed), and `Overdue` (closed), with exact time-to-submit countdowns.
+- **Assignment tracking**: `Pending`, `Late OK` (past due, late submission still allowed), and `Overdue` (closed), with exact time-to-submit countdowns.
 - **Attendance tracking**: `can miss N` / `must attend N` margins using exact rational math, ignoring `IAM` rows.
-- **Current-semester marks & grades**: published marks matrix and grades with SGPA/CGPA (when available), in CLI tables/JSON and TUI tabs.
+- **Current-semester marks and grades**: published marks matrix and grades with SGPA/CGPA (when available), in CLI tables/JSON and TUI tabs.
+- **Course overview**: list current courses with assignment counts.
 - **Remembered login**: stores password in the OS keyring (`keyring` crate) and caches session cookies (`0600`) in `~/.cache/aums-cli/session.json`. Automatically re-logins silently when sessions expire.
+- **Daily notifications**: manage a systemd user timer for assignment and attendance notifications at 17:30 IST.
+- **Diagnostics**: check configuration, keyring, cached session, and AUMS connectivity.
 - **AUMS quirk handling**: CAS login retries with fresh cookie jar, `ErrMultipleWindow` (`windowname` + `?task=off`), `authorized_token` JS cookie extraction, `/portal/login` Sakai iframe settlement, concurrent course tool-page status scraping, and portal-expiry auto-relogin.
 
 ## Usage
 
 ```bash
-aums                 # Pending/Late/Overdue assignments (9-line inline TUI in TTY)
-aums a               # Attendance info (or `aums attendance`)
-aums m               # Current-semester published marks (or `aums marks`)
-aums g               # Current-semester grades & GPA (or `aums grades`)
-aums -h              # Help
-aums --plain         # Plain table output instead of TUI
-aums --json          # JSON output
-aums login           # Log in and save credentials in OS keyring
-aums logout          # Clear cached session (--forget-password to also clear keyring)
-aums courses         # List courses and assignment counts
-aums doctor          # Check config, OS keyring, and session status
+aums                        # Pending, late-allowed, and overdue assignments (TUI in a TTY)
+aums assignments             # Same as default [alias: as]
+aums attendance              # Attendance and how many classes you can miss [alias: a]
+aums marks                   # Current-semester published marks [alias: m]
+aums grades                  # Current-semester grades and GPA [alias: g]
+aums courses                 # Courses and assignment counts [alias: c]
+aums login                   # Log in, save keyring credentials, and cache session
+aums logout                  # Clear cached session; --forget-password also removes keyring password
+aums doctor                  # Check configuration, keyring, session, and AUMS connectivity
+aums schedule status         # Show daily notification timer status
+aums schedule enable         # Enable daily notification timers
+aums schedule disable        # Disable and remove daily notification timers
+aums --plain                 # Print table output instead of the TUI
+aums --json                  # Output JSON instead of TUI/table
+aums --config ./config.toml  # Use a specific config file
+aums --reuse-only            # Reuse cached session; never log in
+aums --notify                # Send a desktop notification (via notify-send)
+aums -v                      # Enable verbose debug logging
+aums -h                      # Print command help
 ```
+
+`--plain`, `--json`, `--config`, `--reuse-only`, `--notify`, and `-v` are global options and can be used with subcommands. In non-interactive output contexts, the CLI prints tables unless `--json` is selected.
 
 ## Build & Install
 
