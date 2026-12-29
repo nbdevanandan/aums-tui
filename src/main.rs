@@ -3,12 +3,14 @@ mod client;
 mod config;
 mod models;
 mod render;
+mod schedule;
 mod tui;
 
 use crate::client::{AumsClient, AumsError};
 use crate::config::{
-    Config, clear_session, default_config_path, keyring_delete_password, keyring_get_password,
-    keyring_has_password, keyring_save_password, load_config, save_config, session_path,
+    Config, clear_session, default_config_path, detect_campus_from_username, ensure_dirs,
+    keyring_delete_password, keyring_get_password, keyring_has_password, keyring_save_password,
+    load_config, resolve_campus, save_config, session_path, state_dir,
 };
 use crate::models::AssignmentBucket;
 use crate::render::{
@@ -28,9 +30,9 @@ use tracing::Level;
 #[command(
     name = "aums",
     version,
-    about = "Fast Rust CLI & 3-line inline TUI for Amrita University AUMS",
-    long_about = "Fast Rust CLI & 3-line inline TUI for Amrita University AUMS.\n\n\
-        Running `aums` with no subcommand shows pending assignments (interactive 3-line TUI in a terminal, or a table with --plain/--json)."
+    about = "Fast Rust CLI & fzf-style inline TUI for Amrita University AUMS",
+    long_about = "Fast Rust CLI & fzf-style inline TUI for Amrita University AUMS.\n\n\
+        Running `aums` with no subcommand shows pending assignments (interactive inline TUI in a terminal, or a table with --plain/--json)."
 )]
 struct Cli {
     /// Path to config.toml
@@ -109,6 +111,10 @@ enum Commands {
         #[arg(short, long)]
         username: Option<String>,
 
+        /// Campus name (amritapuri, coimbatore, bengaluru, chennai, kochi, amaravati) or AUMS URL
+        #[arg(short, long)]
+        campus: Option<String>,
+
         /// Do not save the password to the OS keyring
         #[arg(long)]
         no_save_password: bool,
@@ -156,16 +162,43 @@ enum ScheduleAction {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let max_level = if cli.verbose { Level::DEBUG } else { Level::WARN };
-    tracing_subscriber::fmt()
-        .with_max_level(max_level)
-        .with_writer(io::stderr)
-        .init();
+    let will_tui = !cli.plain
+        && !cli.json
+        && !cli.notify
+        && io::stdout().is_terminal()
+        && matches!(
+            cli.command,
+            None | Some(Commands::Assignments { .. }) | Some(Commands::Attendance { .. })
+        );
+
+    init_logging(cli.verbose, will_tui);
 
     if let Err(err) = run(cli).await {
         eprintln!("aums: {err:#}");
         std::process::exit(1);
     }
+}
+
+fn init_logging(verbose: bool, to_file: bool) {
+    let max_level = if verbose { Level::DEBUG } else { Level::WARN };
+    if to_file
+        && ensure_dirs().is_ok()
+        && let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(state_dir().join("aums.log"))
+    {
+        tracing_subscriber::fmt()
+            .with_max_level(max_level)
+            .with_ansi(false)
+            .with_writer(file)
+            .init();
+        return;
+    }
+    tracing_subscriber::fmt()
+        .with_max_level(max_level)
+        .with_writer(io::stderr)
+        .init();
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -222,6 +255,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Some(Commands::Login {
             username,
+            campus,
             no_save_password,
             force,
             reset_password,
@@ -230,6 +264,7 @@ async fn run(cli: Cli) -> Result<()> {
                 config,
                 cfg_path,
                 username,
+                campus,
                 !no_save_password,
                 force,
                 reset_password,
@@ -396,19 +431,38 @@ async fn cmd_login(
     mut config: Config,
     cfg_path: Option<&std::path::Path>,
     username: Option<String>,
+    campus: Option<String>,
     save_to_keyring: bool,
     force: bool,
     reset_password: bool,
 ) -> Result<()> {
     if let Some(u) = username {
         config.username = u.trim().to_string();
-        save_config(&config, cfg_path)?;
     }
     if config.username.is_empty() {
         anyhow::ensure!(io::stdin().is_terminal(), "username is required");
         config.username = prompt_username()?;
-        save_config(&config, cfg_path)?;
     }
+
+    if let Some(c) = campus {
+        let (name, url) = resolve_campus(&c);
+        config.campus = name;
+        config.base_url = url;
+    } else if let Some((name, url)) = detect_campus_from_username(&config.username) {
+        config.campus = name.to_string();
+        config.base_url = url.to_string();
+    } else if io::stdin().is_terminal() {
+        print!("Campus [{}] (am/cb/bl/ch/kh/av or URL): ", config.campus);
+        io::stdout().flush()?;
+        let mut buf = String::new();
+        io::stdin().read_line(&mut buf)?;
+        if !buf.trim().is_empty() {
+            let (name, url) = resolve_campus(&buf);
+            config.campus = name;
+            config.base_url = url;
+        }
+    }
+    save_config(&config, cfg_path)?;
 
     let client = AumsClient::new(config.clone())?;
     if !force && !reset_password && client.load_cached_session().await {
@@ -440,7 +494,7 @@ async fn cmd_doctor(config: &Config, cfg_path: Option<&std::path::Path>) -> Resu
     let target_cfg = cfg_path.map(PathBuf::from).unwrap_or_else(default_config_path);
     println!("Config:   {} ({})", target_cfg.display(), if target_cfg.exists() { "exists" } else { "default" });
     println!("Username: {}", if config.username.is_empty() { "<unset>" } else { &config.username });
-    println!("Base URL: {}", config.root());
+    println!("Campus:   {} ({})", config.campus, config.root());
     println!(
         "Keyring:  {}",
         if keyring_has_password(&config.username) { "password stored" } else { "not stored" }
@@ -455,53 +509,17 @@ async fn cmd_doctor(config: &Config, cfg_path: Option<&std::path::Path>) -> Resu
 }
 
 fn cmd_schedule(action: ScheduleAction) -> Result<()> {
-    let systemd_dir = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from(".config"))
-        .join("systemd/user");
-    let exe = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from("aums"))
-        .display()
-        .to_string();
-
     match action {
         ScheduleAction::Enable { time } => {
-            std::fs::create_dir_all(&systemd_dir)?;
-            let service = format!(
-                "[Unit]\nDescription=Daily AUMS assignment & attendance notification\n\n\
-                [Service]\nType=oneshot\nExecStart={exe} --plain --notify assignments\n\
-                ExecStart={exe} --plain --notify attendance\n"
-            );
-            let timer = format!(
-                "[Unit]\nDescription=Daily AUMS notification timer\n\n\
-                [Timer]\nOnCalendar=*-*-* {time}:00\nPersistent=true\n\n\
-                [Install]\nWantedBy=timers.target\n"
-            );
-            std::fs::write(systemd_dir.join("aums-notify.service"), service)?;
-            std::fs::write(systemd_dir.join("aums-notify.timer"), timer)?;
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "daemon-reload"])
-                .status();
-            let status = std::process::Command::new("systemctl")
-                .args(["--user", "enable", "--now", "aums-notify.timer"])
-                .status()?;
-            anyhow::ensure!(status.success(), "systemctl enable failed");
+            schedule::enable(&time)?;
             println!("Enabled daily AUMS notification timer at {time}.");
         }
         ScheduleAction::Disable => {
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "disable", "--now", "aums-notify.timer"])
-                .status();
-            let _ = std::fs::remove_file(systemd_dir.join("aums-notify.service"));
-            let _ = std::fs::remove_file(systemd_dir.join("aums-notify.timer"));
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "daemon-reload"])
-                .status();
+            schedule::disable()?;
             println!("Disabled and removed AUMS notification timer.");
         }
         ScheduleAction::Status => {
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "list-timers", "aums-notify*"])
-                .status();
+            schedule::print_status()?;
         }
     }
     Ok(())

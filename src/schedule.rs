@@ -1,0 +1,110 @@
+use anyhow::Result;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+const SERVICE_NAME: &str = "aums-notify.service";
+const TIMER_NAME: &str = "aums-notify.timer";
+
+#[derive(Debug, Clone)]
+pub struct ScheduleState {
+    pub enabled: bool,
+    pub time: String,
+}
+
+fn systemd_user_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from(".config"))
+        .join("systemd/user")
+}
+
+pub fn current_state() -> ScheduleState {
+    let timer_path = systemd_user_dir().join(TIMER_NAME);
+    let time = fs::read_to_string(&timer_path)
+        .ok()
+        .and_then(|body| {
+            body.lines()
+                .find_map(|l| l.strip_prefix("OnCalendar=*-*-* "))
+                .map(|rest| rest.trim_end_matches(":00").to_string())
+        })
+        .unwrap_or_else(|| "17:30".to_string());
+
+    let enabled = Command::new("systemctl")
+        .args(["--user", "is-enabled", "--quiet", TIMER_NAME])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    ScheduleState { enabled, time }
+}
+
+pub fn enable(time: &str) -> Result<()> {
+    let clean = normalize_hhmm(time)?;
+    let dir = systemd_user_dir();
+    fs::create_dir_all(&dir)?;
+
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("aums"))
+        .display()
+        .to_string();
+
+    let service = format!(
+        "[Unit]\nDescription=Daily AUMS assignment & attendance notification\n\n\
+        [Service]\nType=oneshot\nExecStart={exe} --plain --notify assignments\n\
+        ExecStart={exe} --plain --notify attendance\n"
+    );
+    let timer = format!(
+        "[Unit]\nDescription=Daily AUMS notification timer\n\n\
+        [Timer]\nOnCalendar=*-*-* {clean}:00\nPersistent=true\n\n\
+        [Install]\nWantedBy=timers.target\n"
+    );
+
+    fs::write(dir.join(SERVICE_NAME), service)?;
+    fs::write(dir.join(TIMER_NAME), timer)?;
+
+    let _ = Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
+    let status = Command::new("systemctl")
+        .args(["--user", "enable", "--now", TIMER_NAME])
+        .status()?;
+    anyhow::ensure!(status.success(), "systemctl enable failed");
+    Ok(())
+}
+
+pub fn disable() -> Result<()> {
+    let _ = Command::new("systemctl")
+        .args(["--user", "disable", "--now", TIMER_NAME])
+        .status();
+    let dir = systemd_user_dir();
+    let _ = fs::remove_file(dir.join(SERVICE_NAME));
+    let _ = fs::remove_file(dir.join(TIMER_NAME));
+    let _ = Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
+    Ok(())
+}
+
+pub fn print_status() -> Result<()> {
+    let st = current_state();
+    println!(
+        "Schedule: {} ({})",
+        if st.enabled { "enabled" } else { "disabled" },
+        st.time
+    );
+    let _ = Command::new("systemctl")
+        .args(["--user", "list-timers", "aums-notify*"])
+        .status();
+    Ok(())
+}
+
+fn normalize_hhmm(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    let (h_str, m_str) = s
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("time must be HH:MM (e.g. 17:30)"))?;
+    let h: u32 = h_str.parse()?;
+    let m: u32 = m_str.parse()?;
+    anyhow::ensure!(h < 24 && m < 60, "invalid time {s}");
+    Ok(format!("{h:02}:{m:02}"))
+}

@@ -23,7 +23,8 @@ Rust CLI & 3-line inline interactive TUI for Amrita University AUMS (CAS + Sakai
 - [x] Implemented `src/render.rs` (CLI table & JSON renderers)
 - [x] Implemented `src/tui.rs` (3-line inline interactive Ratatui TUI with `Viewport::Inline(3)`)
 - [x] Implemented `src/main.rs` (`clap` CLI with `aums`, `aums a` / `attendance`, `login`, `logout`, `courses`, `doctor`)
-- [x] Added `README.md` and unit tests (`cargo test` — 3/3 passing, `cargo clippy -- -D warnings` — 0 warnings, `cargo build --release` — clean)
+- [x] Added `README.md` and unit tests (`cargo test` — 4/4 passing, `cargo clippy -- -D warnings` — 0 warnings, `cargo build --release` — clean)
 - [x] Polished 3-line inline TUI with minimal icons & contextual controls, trimmed Cargo dependencies, and refactored to idiomatic Rust 2024 (`let`-chains, `AssignmentFilter`, shared `fetch_assignments_enriched`)
-- [x] Upgraded TUI to `fzf`-style 9-line inline drawer (`Viewport::Inline(9)`) with dark background tint, selection highlight bar, natural phrases (`can miss N classes`, `due in ...`), and overall attendance margin (`overall_summary`)
-- [x] Added `--notify` (`notify-send`) and `aums schedule enable/disable/status` systemd user timer management
+- [x] Upgraded TUI to `fzf`-style 9-line inline drawer (`Viewport::Inline(9)`) with transparent background (`Color::Reset`), selection highlight bar, natural phrases (`can miss N classes`, `due in ...`), and overall attendance margin (`overall_summary`)
+- [x] Added `--notify` (`notify-send`), `aums schedule`, and TUI `s` keybind for daily notification scheduling
+- [x] Added Amrita campus auto-detection from roll number prefix (`AM`/`CB`/`BL`/`CH`/`KH`/`AV`) + `c` keybind / `--campus` override, and routed `-v` TUI logs to `~/.local/state/aums-cli/aums.log`

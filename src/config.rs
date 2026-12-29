@@ -9,6 +9,47 @@ use reqwest::Url;
 pub const APP_NAME: &str = "aums-cli";
 pub const KEYRING_SERVICE: &str = "aums-cli";
 
+pub const CAMPUSES: &[(&str, &str, &str)] = &[
+    ("amritapuri", "am", "https://aumsam.amrita.edu"),
+    ("coimbatore", "cb", "https://aumscb.amrita.edu"),
+    ("bengaluru", "bl", "https://aumsblr.amrita.edu"),
+    ("chennai", "ch", "https://aumsch.amrita.edu"),
+    ("kochi", "kh", "https://aumskochi.amrita.edu"),
+    ("amaravati", "av", "https://aumsav.amrita.edu"),
+];
+
+pub fn detect_campus_from_username(username: &str) -> Option<(&'static str, &'static str)> {
+    let upper = username.trim().to_ascii_uppercase();
+    let prefix = upper.split('.').next()?;
+    CAMPUSES
+        .iter()
+        .find(|(_, code, _)| prefix.eq_ignore_ascii_case(code))
+        .map(|(name, _, url)| (*name, *url))
+}
+
+pub fn resolve_campus(input: &str) -> (String, String) {
+    let trimmed = input.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let host = Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(ToString::to_string))
+            .unwrap_or_else(|| "custom".to_string());
+        return (host, trimmed.trim_end_matches('/').to_string());
+    }
+    for &(name, code, url) in CAMPUSES {
+        if lower == name || lower == code || (lower == "blr" && code == "bl") {
+            return (name.to_string(), url.to_string());
+        }
+    }
+    let url = if lower.contains('.') {
+        format!("https://{}", trimmed.trim_end_matches('/'))
+    } else {
+        format!("https://aums{lower}.amrita.edu")
+    };
+    (lower, url)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -354,4 +395,31 @@ pub fn save_submission_statuses(
         &submission_statuses_path(),
         &serde_json::to_string_pretty(&payload)?,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn campus_detection_and_resolution() {
+        assert_eq!(
+            detect_campus_from_username("AM.EN.U4CSE23001"),
+            Some(("amritapuri", "https://aumsam.amrita.edu"))
+        );
+        assert_eq!(
+            detect_campus_from_username("cb.en.u4ece22010"),
+            Some(("coimbatore", "https://aumscb.amrita.edu"))
+        );
+        assert_eq!(detect_campus_from_username("customuser"), None);
+
+        assert_eq!(
+            resolve_campus("blr"),
+            ("bengaluru".into(), "https://aumsblr.amrita.edu".into())
+        );
+        assert_eq!(
+            resolve_campus("https://aums.example.edu/"),
+            ("aums.example.edu".into(), "https://aums.example.edu".into())
+        );
+    }
 }

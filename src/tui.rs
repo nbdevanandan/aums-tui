@@ -1,7 +1,11 @@
 use crate::attendance::{AttendanceRecord, overall_summary};
 use crate::client::{AumsClient, AumsError};
-use crate::config::{Config, keyring_get_password, keyring_save_password, save_config};
+use crate::config::{
+    Config, detect_campus_from_username, keyring_get_password, keyring_save_password,
+    resolve_campus, save_config,
+};
 use crate::models::{Assignment, AssignmentBucket, Site};
+use crate::schedule::{self, ScheduleState};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -22,9 +26,8 @@ use tokio::sync::mpsc;
 
 const INLINE_HEIGHT: u16 = 9;
 const LIST_ROWS: usize = 6;
-const BG_PANEL: Color = Color::Rgb(22, 24, 33);
-const BG_SELECTED: Color = Color::Rgb(42, 47, 65);
-const BG_HEADER: Color = Color::Rgb(30, 33, 45);
+const BG_TRANSPARENT: Color = Color::Reset;
+const BG_SELECTED: Color = Color::Indexed(236);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -65,13 +68,37 @@ struct AssignmentView {
 
 enum InputMode {
     Normal,
-    Username { buf: String },
-    Password { username: String, buf: String },
+    Username {
+        buf: String,
+    },
+    Campus {
+        username: Option<String>,
+        buf: String,
+    },
+    Password {
+        username: String,
+        campus: String,
+        base_url: String,
+        buf: String,
+    },
+    Schedule {
+        buf: String,
+        enabled: bool,
+    },
 }
 
 enum WorkerCmd {
     Refresh,
-    Login { username: String, password: String },
+    Login {
+        username: String,
+        password: String,
+        campus: String,
+        base_url: String,
+    },
+    SetCampus {
+        campus: String,
+        base_url: String,
+    },
 }
 
 enum TuiMsg {
@@ -104,7 +131,7 @@ impl Drop for RawModeGuard {
 }
 
 pub async fn run_inline_tui(
-    config: Config,
+    mut config: Config,
     config_path: Option<PathBuf>,
     tz: Tz,
     initial_tab: Tab,
@@ -137,6 +164,7 @@ pub async fn run_inline_tui(
     let mut overdue: Vec<AssignmentView> = Vec::new();
     let mut attendance: Vec<AttendanceRecord> = Vec::new();
     let mut semester = String::new();
+    let mut sched: ScheduleState = schedule::current_state();
     let mut status_badge = "◌ connecting".to_string();
     let mut error_line: Option<String> = None;
     let mut input_mode = if config.username.is_empty() && !reuse_only {
@@ -153,8 +181,8 @@ pub async fn run_inline_tui(
             let area = frame.area();
             let width = area.width as usize;
 
-            // fzf-style subtle dark backdrop for the inline drawer
-            frame.render_widget(Block::default().style(Style::default().bg(BG_PANEL)), area);
+            // Transparent background so terminal opacity/blur shines through
+            frame.render_widget(Block::default().style(Style::default().bg(BG_TRANSPARENT)), area);
 
             let rows = Layout::vertical([
                 Constraint::Length(1),
@@ -164,7 +192,7 @@ pub async fn run_inline_tui(
             ])
             .split(area);
 
-            // Row 0: Tabs + Sync Status
+            // Row 0: Tabs + Schedule badge + Sync Status
             frame.render_widget(
                 Paragraph::new(build_tab_line(
                     active_tab,
@@ -173,10 +201,10 @@ pub async fn run_inline_tui(
                     overdue.len(),
                     attendance.len(),
                     &semester,
+                    &sched,
                     &status_badge,
                     width,
-                ))
-                .style(Style::default().bg(BG_HEADER)),
+                )),
                 rows[0],
             );
 
@@ -187,9 +215,14 @@ pub async fn run_inline_tui(
                     Span::styled("· username: ", Style::default().fg(Color::Gray)),
                     Span::styled(format!("{buf}_"), Style::default().fg(Color::Yellow)),
                 ]),
-                InputMode::Password { username, buf } => Line::from(vec![
+                InputMode::Campus { buf, .. } => Line::from(vec![
+                    Span::styled(" 🏫 Campus ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::styled("(am/cb/bl/ch/kh/av or URL): ", Style::default().fg(Color::Gray)),
+                    Span::styled(format!("{buf}_"), Style::default().fg(Color::Yellow)),
+                ]),
+                InputMode::Password { username, campus, buf, .. } => Line::from(vec![
                     Span::styled(
-                        format!(" 🔑 {username} "),
+                        format!(" 🔑 {username} ({campus}) "),
                         Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled("· password: ", Style::default().fg(Color::Gray)),
@@ -198,6 +231,14 @@ pub async fn run_inline_tui(
                         Style::default().fg(Color::Yellow),
                     ),
                 ]),
+                InputMode::Schedule { buf, enabled } => {
+                    let state_txt = if *enabled { "enabled" } else { "disabled" };
+                    Line::from(vec![
+                        Span::styled(" ⏰ Daily Notify ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("({state_txt}) · time HH:MM: "), Style::default().fg(Color::Gray)),
+                        Span::styled(format!("{buf}_"), Style::default().fg(Color::Yellow)),
+                    ])
+                }
                 InputMode::Normal => {
                     if let Some(err) = &error_line {
                         Line::from(Span::styled(
@@ -213,15 +254,13 @@ pub async fn run_inline_tui(
                             &attendance,
                             config.min_attendance,
                             indices[active_tab as usize],
+                            &config.campus,
                             width,
                         )
                     }
                 }
             };
-            frame.render_widget(
-                Paragraph::new(summary_line).style(Style::default().bg(BG_PANEL)),
-                rows[1],
-            );
+            frame.render_widget(Paragraph::new(summary_line), rows[1]);
 
             // Rows 2..8: fzf-style scrollable list
             let list_rows = Layout::vertical(vec![Constraint::Length(1); LIST_ROWS]).split(rows[2]);
@@ -237,16 +276,13 @@ pub async fn run_inline_tui(
             );
             for (i, row_area) in list_rows.iter().enumerate() {
                 if let Some((line, selected)) = rendered_rows.get(i) {
-                    let bg = if *selected { BG_SELECTED } else { BG_PANEL };
+                    let bg = if *selected { BG_SELECTED } else { BG_TRANSPARENT };
                     frame.render_widget(
                         Paragraph::new(line.clone()).style(Style::default().bg(bg)),
                         *row_area,
                     );
                 } else {
-                    frame.render_widget(
-                        Paragraph::new("").style(Style::default().bg(BG_PANEL)),
-                        *row_area,
-                    );
+                    frame.render_widget(Paragraph::new(""), *row_area);
                 }
             }
 
@@ -255,21 +291,21 @@ pub async fn run_inline_tui(
             let hint = match &input_mode {
                 InputMode::Normal => {
                     if error_line.is_some() {
-                        " r retry · l login · q quit"
+                        " r retry · l login · c campus · s schedule · q quit"
                     } else if cur_len > 1 {
-                        " ←→ tab · ↑↓ select · 1-4 jump · r sync · l login · q quit"
+                        " ←→ tab · ↑↓ select · r sync · s schedule · c campus · l login · q quit"
                     } else {
-                        " ←→ tab · 1-4 jump · r sync · l login · q quit"
+                        " ←→ tab · r sync · s schedule · c campus · l login · q quit"
                     }
                 }
+                InputMode::Schedule { .. } => " enter enable/save · d disable · esc cancel",
                 _ => " enter submit · esc cancel",
             };
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     truncate(hint, width),
                     Style::default().fg(Color::DarkGray),
-                ))
-                .style(Style::default().bg(BG_HEADER)),
+                )),
                 rows[3],
             );
         })?;
@@ -288,6 +324,8 @@ pub async fn run_inline_tui(
                             } else {
                                 InputMode::Password {
                                     username: config.username.clone(),
+                                    campus: config.campus.clone(),
+                                    base_url: config.base_url.clone(),
                                     buf: String::new(),
                                 }
                             };
@@ -331,27 +369,101 @@ pub async fn run_inline_tui(
                         KeyCode::Enter => {
                             let u = buf.trim().to_string();
                             if !u.is_empty() {
-                                input_mode = InputMode::Password {
-                                    username: u,
-                                    buf: String::new(),
-                                };
+                                if let Some((campus, url)) = detect_campus_from_username(&u) {
+                                    config.campus = campus.to_string();
+                                    config.base_url = url.to_string();
+                                    input_mode = InputMode::Password {
+                                        username: u,
+                                        campus: campus.to_string(),
+                                        base_url: url.to_string(),
+                                        buf: String::new(),
+                                    };
+                                } else {
+                                    input_mode = InputMode::Campus {
+                                        username: Some(u),
+                                        buf: config.campus.clone(),
+                                    };
+                                }
                             }
                         }
                         KeyCode::Char(c) => buf.push(c),
                         _ => {}
                     },
-                    InputMode::Password { username, buf } => match key.code {
+                    InputMode::Campus { username, buf } => match key.code {
+                        KeyCode::Esc => input_mode = InputMode::Normal,
+                        KeyCode::Backspace => { buf.pop(); }
+                        KeyCode::Enter => {
+                            let raw = buf.trim();
+                            let (campus, base_url) = if raw.is_empty() {
+                                (config.campus.clone(), config.base_url.clone())
+                            } else {
+                                resolve_campus(raw)
+                            };
+                            config.campus = campus.clone();
+                            config.base_url = base_url.clone();
+                            if let Some(u) = username.clone() {
+                                input_mode = InputMode::Password {
+                                    username: u,
+                                    campus,
+                                    base_url,
+                                    buf: String::new(),
+                                };
+                            } else {
+                                input_mode = InputMode::Normal;
+                                error_line = None;
+                                status_badge = "◌ syncing".to_string();
+                                let _ = cmd_tx.send(WorkerCmd::SetCampus { campus, base_url }).await;
+                            }
+                        }
+                        KeyCode::Char(c) => buf.push(c),
+                        _ => {}
+                    },
+                    InputMode::Password { username, campus, base_url, buf } => match key.code {
                         KeyCode::Esc => input_mode = InputMode::Normal,
                         KeyCode::Backspace => { buf.pop(); }
                         KeyCode::Enter => {
                             let u = username.clone();
                             let p = buf.clone();
+                            let c = campus.clone();
+                            let b = base_url.clone();
                             input_mode = InputMode::Normal;
                             error_line = None;
                             status_badge = "◌ logging in".to_string();
-                            let _ = cmd_tx.send(WorkerCmd::Login { username: u, password: p }).await;
+                            let _ = cmd_tx
+                                .send(WorkerCmd::Login {
+                                    username: u,
+                                    password: p,
+                                    campus: c,
+                                    base_url: b,
+                                })
+                                .await;
                         }
                         KeyCode::Char(c) => buf.push(c),
+                        _ => {}
+                    },
+                    InputMode::Schedule { buf, .. } => match key.code {
+                        KeyCode::Esc => input_mode = InputMode::Normal,
+                        KeyCode::Backspace => { buf.pop(); }
+                        KeyCode::Char('d') => {
+                            if let Err(e) = schedule::disable() {
+                                error_line = Some(e.to_string());
+                            } else {
+                                sched.enabled = false;
+                                error_line = None;
+                            }
+                            input_mode = InputMode::Normal;
+                        }
+                        KeyCode::Enter => {
+                            let t = buf.trim().to_string();
+                            if let Err(e) = schedule::enable(&t) {
+                                error_line = Some(e.to_string());
+                            } else {
+                                sched = schedule::current_state();
+                                error_line = None;
+                            }
+                            input_mode = InputMode::Normal;
+                        }
+                        KeyCode::Char(c) if c.is_ascii_digit() || c == ':' => buf.push(c),
                         _ => {}
                     },
                     InputMode::Normal => match key.code {
@@ -380,6 +492,21 @@ pub async fn run_inline_tui(
                             error_line = None;
                             status_badge = "◌ syncing".to_string();
                             let _ = cmd_tx.send(WorkerCmd::Refresh).await;
+                        }
+                        KeyCode::Char('s') => {
+                            error_line = None;
+                            sched = schedule::current_state();
+                            input_mode = InputMode::Schedule {
+                                buf: sched.time.clone(),
+                                enabled: sched.enabled,
+                            };
+                        }
+                        KeyCode::Char('c') => {
+                            error_line = None;
+                            input_mode = InputMode::Campus {
+                                username: None,
+                                buf: config.campus.clone(),
+                            };
                         }
                         KeyCode::Char('l') => {
                             error_line = None;
@@ -427,6 +554,7 @@ fn build_tab_line(
     o: usize,
     a: usize,
     semester: &str,
+    sched: &ScheduleState,
     status_badge: &str,
     width: usize,
 ) -> Line<'static> {
@@ -464,9 +592,18 @@ fn build_tab_line(
         spans.push(Span::raw("  "));
     }
 
-    let badge_len = status_badge.chars().count() + 1;
-    if width > used + badge_len {
-        spans.push(Span::raw(" ".repeat(width - used - badge_len)));
+    let sched_badge = if sched.enabled {
+        format!("⏰ {}  ", sched.time)
+    } else {
+        String::new()
+    };
+
+    let right_len = sched_badge.chars().count() + status_badge.chars().count() + 1;
+    if width > used + right_len {
+        spans.push(Span::raw(" ".repeat(width - used - right_len)));
+    }
+    if !sched_badge.is_empty() {
+        spans.push(Span::styled(sched_badge, Style::default().fg(Color::Cyan)));
     }
     let badge_color = if status_badge.starts_with('●') {
         Color::Green
@@ -488,6 +625,7 @@ fn build_summary_line(
     attendance: &[AttendanceRecord],
     min_att: u32,
     selected_idx: usize,
+    campus: &str,
     width: usize,
 ) -> Line<'static> {
     if active == Tab::Attendance {
@@ -518,7 +656,7 @@ fn build_summary_line(
             ));
         }
         return Line::from(Span::styled(
-            " Attendance summary",
+            format!(" Attendance summary · {campus}"),
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -536,7 +674,7 @@ fn build_summary_line(
         String::new()
     };
     Line::from(Span::styled(
-        truncate(&format!(" {label}{pos}"), width),
+        truncate(&format!(" {label}{pos} · {campus}"), width),
         Style::default().fg(Color::Gray),
     ))
 }
@@ -692,17 +830,47 @@ async fn worker_loop(
     mut cmd_rx: mpsc::Receiver<WorkerCmd>,
     msg_tx: mpsc::Sender<TuiMsg>,
 ) {
-    let Ok(client) = AumsClient::new(config.clone()) else {
+    let Ok(mut client) = AumsClient::new(config.clone()) else {
         let _ = msg_tx.send(TuiMsg::Error("HTTP client init failed".into())).await;
         return;
     };
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
-            WorkerCmd::Login { username, password } => {
+            WorkerCmd::SetCampus { campus, base_url } => {
+                config.campus = campus;
+                config.base_url = base_url;
+                let _ = save_config(&config, config_path.as_deref());
+                let Ok(new_client) = AumsClient::new(config.clone()) else {
+                    let _ = msg_tx.send(TuiMsg::Error("HTTP client init failed".into())).await;
+                    continue;
+                };
+                client = new_client;
+                if !reuse_only && let Some(pw) = keyring_get_password(&config.username) {
+                    let _ = msg_tx.send(TuiMsg::Status("◌ logging in".into())).await;
+                    if let Err(e) = client.login_with_retries(&config.username, &pw, 3).await {
+                        let _ = msg_tx.send(TuiMsg::Error(e.to_string())).await;
+                        continue;
+                    }
+                    fetch_and_send(&client, &config, tz, reuse_only, &msg_tx).await;
+                } else {
+                    let _ = msg_tx.send(TuiMsg::NeedLogin("press l to log in".into())).await;
+                }
+            }
+            WorkerCmd::Login {
+                username,
+                password,
+                campus,
+                base_url,
+            } => {
                 config.username = username.clone();
+                config.campus = campus;
+                config.base_url = base_url;
                 let _ = save_config(&config, config_path.as_deref());
                 let _ = keyring_save_password(&username, &password);
+                if let Ok(new_client) = AumsClient::new(config.clone()) {
+                    client = new_client;
+                }
                 let _ = msg_tx.send(TuiMsg::Status("◌ logging in".into())).await;
                 if let Err(e) = client.login_with_retries(&username, &password, 3).await {
                     let _ = msg_tx.send(TuiMsg::Error(e.to_string())).await;
