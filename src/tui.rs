@@ -1,8 +1,9 @@
 use crate::attendance::{AttendanceRecord, overall_summary};
 use crate::client::{AumsClient, AumsError};
 use crate::config::{
-    Config, detect_campus_from_username, keyring_get_password, keyring_save_password,
-    resolve_campus, save_config,
+    Config, DashboardCache, detect_campus_from_username, keyring_get_password,
+    keyring_save_password, load_dashboard_cache, resolve_campus, save_config,
+    save_dashboard_cache,
 };
 use crate::models::{Assignment, AssignmentBucket, Site};
 use crate::schedule::{self, ScheduleState};
@@ -170,6 +171,25 @@ pub async fn run_inline_tui(
     let mut sched: ScheduleState = schedule::current_state();
     let mut status_badge = "◌ connecting".to_string();
     let mut error_line: Option<String> = None;
+
+    if let Some(cached) = load_dashboard_cache() {
+        let now = Utc::now();
+        let site_map: HashMap<String, Site> = cached
+            .sites
+            .iter()
+            .map(|(id, c)| (id.clone(), Site::from_cached(c)))
+            .collect();
+        let (p, l, o) = bucket_views(&cached.assignments, &site_map, now, tz);
+        pending = p;
+        late_ok = l;
+        overdue = o;
+        attendance = cached.attendance;
+        semester = cached.semester;
+        let cached_at = DateTime::from_timestamp(cached.saved_at, 0)
+            .map(|dt| dt.with_timezone(&tz).format("%H:%M").to_string())
+            .unwrap_or_else(|| "cached".to_string());
+        status_badge = format!("◌ {cached_at} · syncing");
+    }
     let mut input_mode = if config.username.is_empty() && !reuse_only {
         InputMode::Username { buf: String::new() }
     } else {
@@ -994,18 +1014,7 @@ async fn fetch_and_send(
         }
     };
 
-    let mut pending = Vec::new();
-    let mut late_ok = Vec::new();
-    let mut overdue = Vec::new();
-    for a in selected {
-        let view = to_view(&a, &site_map, now, tz);
-        match a.bucket(now) {
-            AssignmentBucket::Pending => pending.push(view),
-            AssignmentBucket::LateAllowed => late_ok.push(view),
-            AssignmentBucket::Overdue => overdue.push(view),
-            AssignmentBucket::Submitted | AssignmentBucket::Closed => {}
-        }
-    }
+    let (pending, late_ok, overdue) = bucket_views(&selected, &site_map, now, tz);
 
     let (semester, attendance) = match client.get_attendance(None).await {
         Ok(res) => res,
@@ -1021,6 +1030,18 @@ async fn fetch_and_send(
         Err(_) => (String::new(), Vec::new()),
     };
 
+    let cache = DashboardCache {
+        saved_at: Utc::now().timestamp(),
+        assignments: selected,
+        sites: site_map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_cached()))
+            .collect(),
+        semester: semester.clone(),
+        attendance: attendance.clone(),
+    };
+    let _ = save_dashboard_cache(&cache);
+
     let synced_at = Utc::now().with_timezone(&tz).format("%H:%M").to_string();
     let _ = msg_tx
         .send(TuiMsg::Loaded {
@@ -1032,6 +1053,27 @@ async fn fetch_and_send(
             synced_at,
         })
         .await;
+}
+
+fn bucket_views(
+    selected: &[Assignment],
+    site_map: &HashMap<String, Site>,
+    now: DateTime<Utc>,
+    tz: Tz,
+) -> (Vec<AssignmentView>, Vec<AssignmentView>, Vec<AssignmentView>) {
+    let mut pending = Vec::new();
+    let mut late_ok = Vec::new();
+    let mut overdue = Vec::new();
+    for a in selected {
+        let view = to_view(a, site_map, now, tz);
+        match a.bucket(now) {
+            AssignmentBucket::Pending => pending.push(view),
+            AssignmentBucket::LateAllowed => late_ok.push(view),
+            AssignmentBucket::Overdue => overdue.push(view),
+            AssignmentBucket::Submitted | AssignmentBucket::Closed => {}
+        }
+    }
+    (pending, late_ok, overdue)
 }
 
 fn to_view(

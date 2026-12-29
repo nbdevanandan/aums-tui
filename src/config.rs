@@ -1,3 +1,5 @@
+use crate::attendance::AttendanceRecord;
+use crate::models::Assignment;
 use anyhow::{Context, Result};
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
@@ -151,6 +153,10 @@ pub fn tool_urls_path() -> PathBuf {
 
 pub fn submission_statuses_path() -> PathBuf {
     cache_dir().join("submission_statuses.json")
+}
+
+pub fn dashboard_cache_path() -> PathBuf {
+    cache_dir().join("dashboard.json")
 }
 
 pub fn ensure_dirs() -> Result<()> {
@@ -394,6 +400,28 @@ pub fn save_submission_statuses(
     write_private_file(
         &submission_statuses_path(),
         &serde_json::to_string_pretty(&payload)?,
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardCache {
+    pub saved_at: i64,
+    pub assignments: Vec<Assignment>,
+    pub sites: HashMap<String, CachedSite>,
+    pub semester: String,
+    pub attendance: Vec<AttendanceRecord>,
+}
+
+pub fn load_dashboard_cache() -> Option<DashboardCache> {
+    let raw = fs::read_to_string(dashboard_cache_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_dashboard_cache(cache: &DashboardCache) -> Result<()> {
+    ensure_dirs()?;
+    write_private_file(
+        &dashboard_cache_path(),
+        &serde_json::to_string_pretty(cache)?,
     )
 }
 
