@@ -59,8 +59,8 @@ pub fn enable(time: &str) -> Result<()> {
 
     let service = format!(
         "[Unit]\nDescription=Daily AUMS assignment & attendance notification\n\n\
-        [Service]\nType=oneshot\nExecStart={exe} --plain --notify assignments\n\
-        ExecStart={exe} --plain --notify attendance\n"
+        [Service]\nType=oneshot\nExecStart=\"{exe}\" --plain --notify assignments\n\
+        ExecStart=\"{exe}\" --plain --notify attendance\n"
     );
     let timer = format!(
         "[Unit]\nDescription=Daily AUMS notification timer\n\n\

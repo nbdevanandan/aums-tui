@@ -1,30 +1,50 @@
-# AGENTS.md — aums-cli
+# AGENTS.md — aums-cli Engineering Guide
 
-Rust CLI & 3-line inline interactive TUI for Amrita University AUMS (CAS + Sakai).
+Fast Rust CLI and `fzf`-style inline TUI for Amrita University AUMS (CAS + Sakai).
+Edition: **Rust 2024**. Binary name: **`aums`**.
 
-## Goals
-- Attendance tracking (`aums a` / `aums attendance`, or Attendance tab in TUI)
-- Pending assignments segregated into **Pending**, **Late OK** (overdue but late submission allowed), and **Overdue** (closed), with **time to submit**
-- Login with OS keyring credential storage (`keyring` crate) + cached session cookies (`session.json`, `0600`) so the user is never prompted for a password on subsequent runs
-- Interactive **3-line inline TUI** (`ratatui` `Viewport::Inline(3)`) below the cursor
-- Standard CLI UX:
-  - `aums` -> assignments (3-line inline TUI in TTY, or table with `--plain`/`--json`)
-  - `aums a` / `aums attendance` -> attendance info
-  - `aums -h` / `aums --help` -> help
-  - `aums login`, `aums logout`, `aums courses`, `aums doctor`
-- Handle AUMS quirks: CAS login retries with fresh cookie jar, `ErrMultipleWindow` (`windowname` + `?task=off`), `authorized_token` JS cookie extraction, `/portal/login` Sakai iframe settlement (`SAKAI2SESSIONID`), per-site `/direct/site/<id>.json` resolution, concurrent tool-page scraping for submission status, GET/HEAD connection-reset retries, and transparent portal-expiry re-login.
+## Quick Commands
+```bash
+cargo clippy --all-targets -- -D warnings   # Lint (must pass with 0 warnings)
+cargo test                                  # Unit tests
+cargo build --release                       # Optimized binary at target/release/aums
+cp target/release/aums ~/.local/bin/aums    # Install locally
+```
 
-## Progress Log
-- [x] Initialized `aums-cli` git repo and Cargo workspace (`Cargo.toml`, `.gitignore`)
-- [x] Implemented `src/config.rs` (XDG dirs, TOML config, OS keyring via `keyring`, `0600` session/site/tool_url/status caches)
-- [x] Implemented `src/models.rs` (assignments, `AssignmentBucket` segregation: `Pending` / `LateAllowed` / `Overdue`, `time_to_submit`, filtering)
-- [x] Implemented `src/attendance.rs` (exact `Frac` rational math, `can_miss` / `must_attend`, HTML form & table parser)
-- [x] Implemented `src/client.rs` (async `AumsClient` with CAS retries, `ErrMultipleWindow`, `authorized_token`, `/portal/login`, concurrent submission status scraping, attendance with `PortalExpired` detection)
-- [x] Implemented `src/render.rs` (CLI table & JSON renderers)
-- [x] Implemented `src/tui.rs` (3-line inline interactive Ratatui TUI with `Viewport::Inline(3)`)
-- [x] Implemented `src/main.rs` (`clap` CLI with `aums`, `aums a` / `attendance`, `login`, `logout`, `courses`, `doctor`)
-- [x] Added `README.md` and unit tests (`cargo test` — 4/4 passing, `cargo clippy -- -D warnings` — 0 warnings, `cargo build --release` — clean)
-- [x] Polished 3-line inline TUI with minimal icons & contextual controls, trimmed Cargo dependencies, and refactored to idiomatic Rust 2024 (`let`-chains, `AssignmentFilter`, shared `fetch_assignments_enriched`)
-- [x] Upgraded TUI to `fzf`-style 9-line inline drawer (`Viewport::Inline(9)`) with transparent background (`Color::Reset`), selection highlight bar, natural phrases (`can miss N classes`, `due in ...`), and overall attendance margin (`overall_summary`)
-- [x] Added `--notify` (`notify-send`), `aums schedule`, and TUI `s` keybind for daily notification scheduling
-- [x] Added Amrita campus auto-detection from roll number prefix (`AM`/`CB`/`BL`/`CH`/`KH`/`AV`) + `c` keybind / `--campus` override, and routed `-v` TUI logs to `~/.local/state/aums-cli/aums.log`
+## Architecture
+| File | Responsibility |
+| --- | --- |
+| `src/main.rs` | `clap` CLI entrypoint, subcommands (`assignments`, `attendance`/`a`, `courses`/`c`, `login`, `logout`, `doctor`, `schedule`), and `-v` log routing (`~/.local/state/aums-cli/aums.log` in TUI mode, `stderr` otherwise). |
+| `src/tui.rs` | `ratatui` `Viewport::Inline(9)` drawer with transparent background (`Color::Reset`), `fzf`-style selection bar (`Color::Indexed(236)`), 5 tabs (`Pending`, `Late OK`, `Overdue`, `Attendance`, `Schedule`), and inline prompts for login/campus/schedule. |
+| `src/client.rs` | Async `AumsClient` (`reqwest` + `reqwest_cookie_store`), CAS login with retries, Sakai session settlement, concurrent submission-status scraping, and attendance fetching. |
+| `src/models.rs` | `Site`, `Assignment`, `AssignmentBucket` (`Pending`, `LateAllowed`, `Overdue`, `Submitted`, `Closed`), `time_to_submit`, and `AssignmentFilter`. |
+| `src/attendance.rs` | `AttendanceRecord`, exact `Frac` rational math (`can_miss`, `must_attend`, `overall_summary`), and HTML form/table parsers (`scraper`). |
+| `src/config.rs` | XDG dirs, TOML config, campus auto-detection (`AM`/`CB`/`BL`/`CH`/`KH`/`AV`), OS keyring (`keyring` crate + `AUMS_PASSWORD` env fallback), and `0600` JSON caches. |
+| `src/render.rs` | Plain table & JSON CLI output, plus `notify-send` desktop notifications (`notify_assignments`, `notify_attendance`). |
+| `src/schedule.rs` | `systemd --user` timer (`aums-notify.timer` / `aums-notify.service`) management with silenced `stdout`/`stderr` so TUI rendering is never corrupted. |
+
+## Engineering Invariants
+1. **Never write to `stderr` while TUI is active**: Any subprocess (e.g. `systemctl`) called from TUI paths must silence `stdout`/`stderr` or capture `.output()`. Tracing logs in TUI mode go to `~/.local/state/aums-cli/aums.log`.
+2. **Preserve terminal transparency**: Keep `BG_TRANSPARENT = Color::Reset` for the TUI backdrop; only highlight the active `▸` row.
+3. **Never prompt unnecessarily**: Reuse `~/.cache/aums-cli/session.json` first, then silently re-login using the OS keyring password (`keyring_get_password`). Only prompt if both are missing.
+4. **Exact attendance math**: Always use `Frac` (never `f64`) for `can_miss`, `must_attend`, and `overall_summary`, and exclude `IAM` rows (`!rec.counted()`).
+5. **Modern Rust 2024**: Use `let`-chains, `let ... else`, `OnceLock`, and keep `clippy --all-targets -- -D warnings` clean.
+
+## AUMS & Sakai Quirks Handled in `src/client.rs`
+- **CAS login instability**: `login_with_retries` retries up to 3 times with a fresh cookie jar and backoff; aborts immediately on DNS failure.
+- **`ErrMultipleWindow`**: Sets `windowname=aums-cli` cookie and hits `service_url?task=off`.
+- **`authorized_token`**: Extracted via regex from dashboard HTML and mirrored into the cookie jar.
+- **Sakai `SAKAI2SESSIONID`**: Must `GET /portal/login` after CAS login; otherwise `/direct/*` returns empty anonymous collections.
+- **Missing current-semester sites**: `/direct/site.json` omits current courses, so `resolve_sites` fetches `/direct/site/<id>.json` and caches in `sites.json`.
+- **Hidden submission status**: `/direct/assignment/my.json` hides student submission state, so `apply_submission_statuses` scrapes each course's Assignments tool page concurrently (max 3) and caches `tool_urls.json` + `submission_statuses.json`.
+- **Connection resets**: `request_with_retry` retries `GET`/`HEAD` up to 3 times; never retries `POST`.
+- **Portal expiry on attendance**: `get_attendance` detects missing `htmlPageTopContainer_selectSem` and returns `AumsError::PortalExpired` so callers can re-login transparently.
+
+## Available Sakai Endpoints for Future Features
+Verified on `aumsam.amrita.edu/direct/describe`:
+- `/direct/announcement/describe` — Course announcements
+- `/direct/gbng/describe` — Gradebook Next Gen (marks/grades)
+- `/direct/sam_pub/describe` — Samigo online quizzes & tests
+- `/direct/calendar/describe` — Calendar events & deadlines
+- `/direct/content/describe` — Course resources / lecture slides
+- `/opac/biblio/opacSearch?searchYN=N` — Library OPAC search

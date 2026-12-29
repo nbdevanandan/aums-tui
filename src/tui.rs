@@ -323,7 +323,7 @@ pub async fn run_inline_tui(
                     TuiMsg::NeedLogin(reason) => {
                         status_badge = "✕ login".to_string();
                         error_line = Some(reason);
-                        if !reuse_only {
+                        if !reuse_only && matches!(input_mode, InputMode::Normal) {
                             input_mode = if config.username.is_empty() {
                                 InputMode::Username { buf: String::new() }
                             } else {
@@ -992,12 +992,10 @@ async fn fetch_and_send(
     let (semester, attendance) = match client.get_attendance(None).await {
         Ok(res) => res,
         Err(AumsError::PortalExpired) if !reuse_only => {
-            if let Some(pw) = keyring_get_password(&config.username) {
-                if client.login_with_retries(&config.username, &pw, 3).await.is_ok() {
-                    client.get_attendance(None).await.unwrap_or_default()
-                } else {
-                    (String::new(), Vec::new())
-                }
+            if let Some(pw) = keyring_get_password(&config.username)
+                && client.login_with_retries(&config.username, &pw, 3).await.is_ok()
+            {
+                client.get_attendance(None).await.unwrap_or_default()
             } else {
                 (String::new(), Vec::new())
             }
