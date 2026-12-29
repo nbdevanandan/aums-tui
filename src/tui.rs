@@ -1,4 +1,4 @@
-use crate::attendance::AttendanceRecord;
+use crate::attendance::{AttendanceRecord, overall_summary};
 use crate::client::{AumsClient, AumsError};
 use crate::config::{Config, keyring_get_password, keyring_save_password, save_config};
 use crate::models::{Assignment, AssignmentBucket, Site};
@@ -12,13 +12,19 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use std::collections::HashMap;
 use std::io::{self, Stdout};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+const INLINE_HEIGHT: u16 = 9;
+const LIST_ROWS: usize = 6;
+const BG_PANEL: Color = Color::Rgb(22, 24, 33);
+const BG_SELECTED: Color = Color::Rgb(42, 47, 65);
+const BG_HEADER: Color = Color::Rgb(30, 33, 45);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -109,7 +115,7 @@ pub async fn run_inline_tui(
     let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::with_options(
         backend,
         TerminalOptions {
-            viewport: Viewport::Inline(3),
+            viewport: Viewport::Inline(INLINE_HEIGHT),
         },
     )?;
 
@@ -146,13 +152,19 @@ pub async fn run_inline_tui(
         terminal.draw(|frame| {
             let area = frame.area();
             let width = area.width as usize;
+
+            // fzf-style subtle dark backdrop for the inline drawer
+            frame.render_widget(Block::default().style(Style::default().bg(BG_PANEL)), area);
+
             let rows = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
+                Constraint::Length(LIST_ROWS as u16),
                 Constraint::Length(1),
             ])
             .split(area);
 
+            // Row 0: Tabs + Sync Status
             frame.render_widget(
                 Paragraph::new(build_tab_line(
                     active_tab,
@@ -163,19 +175,21 @@ pub async fn run_inline_tui(
                     &semester,
                     &status_badge,
                     width,
-                )),
+                ))
+                .style(Style::default().bg(BG_HEADER)),
                 rows[0],
             );
 
-            let line2 = match &input_mode {
+            // Row 1: Summary / Input Prompt / Error
+            let summary_line = match &input_mode {
                 InputMode::Username { buf } => Line::from(vec![
-                    Span::styled("🔑 Login ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::styled(" 🔑 Login ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                     Span::styled("· username: ", Style::default().fg(Color::Gray)),
                     Span::styled(format!("{buf}_"), Style::default().fg(Color::Yellow)),
                 ]),
                 InputMode::Password { username, buf } => Line::from(vec![
                     Span::styled(
-                        format!("🔑 {username} "),
+                        format!(" 🔑 {username} "),
                         Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled("· password: ", Style::default().fg(Color::Gray)),
@@ -187,46 +201,77 @@ pub async fn run_inline_tui(
                 InputMode::Normal => {
                     if let Some(err) = &error_line {
                         Line::from(Span::styled(
-                            truncate(&format!("✕ {err}"), width),
+                            truncate(&format!(" ✕ {err}"), width),
                             Style::default().fg(Color::Red),
                         ))
                     } else {
-                        build_item_line(
+                        build_summary_line(
                             active_tab,
-                            &indices,
                             &pending,
                             &late_ok,
                             &overdue,
                             &attendance,
                             config.min_attendance,
+                            indices[active_tab as usize],
                             width,
                         )
                     }
                 }
             };
-            frame.render_widget(Paragraph::new(line2), rows[1]);
+            frame.render_widget(
+                Paragraph::new(summary_line).style(Style::default().bg(BG_PANEL)),
+                rows[1],
+            );
 
-            let cur_len = active_len(active_tab, &pending, &late_ok, &overdue, &attendance);
-            let line3 = match &input_mode {
-                InputMode::Normal => {
-                    let hint = if error_line.is_some() {
-                        "r retry · l login · q quit"
-                    } else if cur_len > 1 {
-                        "←→ tab · ↑↓ item · 1-4 jump · r sync · l login · q quit"
-                    } else {
-                        "←→ tab · 1-4 jump · r sync · l login · q quit"
-                    };
-                    Line::from(Span::styled(
-                        truncate(hint, width),
-                        Style::default().fg(Color::DarkGray),
-                    ))
+            // Rows 2..8: fzf-style scrollable list
+            let list_rows = Layout::vertical(vec![Constraint::Length(1); LIST_ROWS]).split(rows[2]);
+            let rendered_rows = build_list_rows(
+                active_tab,
+                indices[active_tab as usize],
+                &pending,
+                &late_ok,
+                &overdue,
+                &attendance,
+                config.min_attendance,
+                width,
+            );
+            for (i, row_area) in list_rows.iter().enumerate() {
+                if let Some((line, selected)) = rendered_rows.get(i) {
+                    let bg = if *selected { BG_SELECTED } else { BG_PANEL };
+                    frame.render_widget(
+                        Paragraph::new(line.clone()).style(Style::default().bg(bg)),
+                        *row_area,
+                    );
+                } else {
+                    frame.render_widget(
+                        Paragraph::new("").style(Style::default().bg(BG_PANEL)),
+                        *row_area,
+                    );
                 }
-                _ => Line::from(Span::styled(
-                    "enter submit · esc cancel",
-                    Style::default().fg(Color::DarkGray),
-                )),
+            }
+
+            // Row 8: Minimal contextual footer
+            let cur_len = active_len(active_tab, &pending, &late_ok, &overdue, &attendance);
+            let hint = match &input_mode {
+                InputMode::Normal => {
+                    if error_line.is_some() {
+                        " r retry · l login · q quit"
+                    } else if cur_len > 1 {
+                        " ←→ tab · ↑↓ select · 1-4 jump · r sync · l login · q quit"
+                    } else {
+                        " ←→ tab · 1-4 jump · r sync · l login · q quit"
+                    }
+                }
+                _ => " enter submit · esc cancel",
             };
-            frame.render_widget(Paragraph::new(line3), rows[2]);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    truncate(hint, width),
+                    Style::default().fg(Color::DarkGray),
+                ))
+                .style(Style::default().bg(BG_HEADER)),
+                rows[3],
+            );
         })?;
 
         tokio::select! {
@@ -386,9 +431,9 @@ fn build_tab_line(
     width: usize,
 ) -> Line<'static> {
     let att_label = if semester.is_empty() {
-        format!("◈ Att {a}")
+        format!("◈ Attendance {a}")
     } else {
-        format!("◈ Att S{semester}")
+        format!("◈ Attendance S{semester}")
     };
 
     let tab_text = |icon: &str, name: &str, count: usize, is_active: bool| -> String {
@@ -401,13 +446,13 @@ fn build_tab_line(
 
     let items = [
         (Tab::Pending, tab_text("✦", "Pending", p, active == Tab::Pending), Color::Green),
-        (Tab::LateAllowed, tab_text("◷", "Late", l, active == Tab::LateAllowed), Color::Yellow),
+        (Tab::LateAllowed, tab_text("◷", "Late OK", l, active == Tab::LateAllowed), Color::Yellow),
         (Tab::Overdue, tab_text("✕", "Overdue", o, active == Tab::Overdue), Color::Red),
         (Tab::Attendance, att_label, Color::Cyan),
     ];
 
-    let mut spans = Vec::new();
-    let mut used = 0usize;
+    let mut spans = vec![Span::raw(" ")];
+    let mut used = 1usize;
     for (tab, text, color) in items {
         let style = if tab == active {
             Style::default().fg(color).add_modifier(Modifier::BOLD)
@@ -419,8 +464,8 @@ fn build_tab_line(
         spans.push(Span::raw("  "));
     }
 
-    let badge_len = status_badge.chars().count();
-    if width > used + badge_len + 1 {
+    let badge_len = status_badge.chars().count() + 1;
+    if width > used + badge_len {
         spans.push(Span::raw(" ".repeat(width - used - badge_len)));
     }
     let badge_color = if status_badge.starts_with('●') {
@@ -430,22 +475,83 @@ fn build_tab_line(
     } else {
         Color::Yellow
     };
-    spans.push(Span::styled(status_badge.to_string(), Style::default().fg(badge_color)));
+    spans.push(Span::styled(format!("{status_badge} "), Style::default().fg(badge_color)));
     Line::from(spans)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_item_line(
+fn build_summary_line(
     active: Tab,
-    indices: &[usize; 4],
+    pending: &[AssignmentView],
+    late_ok: &[AssignmentView],
+    overdue: &[AssignmentView],
+    attendance: &[AttendanceRecord],
+    min_att: u32,
+    selected_idx: usize,
+    width: usize,
+) -> Line<'static> {
+    if active == Tab::Attendance {
+        if let Some(overall) = overall_summary(attendance) {
+            let pct = overall
+                .percent()
+                .map(|p| format!("{p:.1}%"))
+                .unwrap_or_else(|| "—".to_string());
+            let phrase = overall.margin_phrase(min_att);
+            let color = if overall.is_below(min_att) {
+                Color::Red
+            } else {
+                Color::Green
+            };
+            let pos = if attendance.len() > 1 {
+                format!(" ({}/{})", selected_idx + 1, attendance.len())
+            } else {
+                String::new()
+            };
+            let text = format!(
+                " Overall: {}/{} ({pct}) · {phrase} (min {min_att}%){pos}",
+                overall.attended.format_compact(),
+                overall.total.format_compact()
+            );
+            return Line::from(Span::styled(
+                truncate(&text, width),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+        }
+        return Line::from(Span::styled(
+            " Attendance summary",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
+    let len = active_len(active, pending, late_ok, overdue, attendance);
+    let label = match active {
+        Tab::Pending => "Upcoming & open assignments",
+        Tab::LateAllowed => "Past due · late submission still accepted",
+        Tab::Overdue => "Past due · closed",
+        Tab::Attendance => unreachable!(),
+    };
+    let pos = if len > 0 {
+        format!(" · {}/{len}", selected_idx + 1)
+    } else {
+        String::new()
+    };
+    Line::from(Span::styled(
+        truncate(&format!(" {label}{pos}"), width),
+        Style::default().fg(Color::Gray),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_list_rows(
+    active: Tab,
+    selected_idx: usize,
     pending: &[AssignmentView],
     late_ok: &[AssignmentView],
     overdue: &[AssignmentView],
     attendance: &[AttendanceRecord],
     min_att: u32,
     width: usize,
-) -> Line<'static> {
-    let idx = indices[active as usize];
+) -> Vec<(Line<'static>, bool)> {
     match active {
         Tab::Pending | Tab::LateAllowed | Tab::Overdue => {
             let list = match active {
@@ -456,85 +562,111 @@ fn build_item_line(
             };
             if list.is_empty() {
                 let (msg, color) = match active {
-                    Tab::Pending => ("✓ all clear — no pending assignments", Color::Green),
-                    Tab::LateAllowed => ("· no late-submission work", Color::DarkGray),
-                    Tab::Overdue => ("· no overdue closed work", Color::DarkGray),
+                    Tab::Pending => (" ✓ All clear — no pending assignments", Color::Green),
+                    Tab::LateAllowed => (" · No late-submission assignments", Color::DarkGray),
+                    Tab::Overdue => (" · No overdue closed assignments", Color::DarkGray),
                     _ => ("", Color::DarkGray),
                 };
-                return Line::from(Span::styled(msg, Style::default().fg(color)));
+                return vec![(Line::from(Span::styled(msg, Style::default().fg(color))), false)];
             }
-            let item = &list[idx];
-            let (icon, bucket_color) = match item.bucket {
-                AssignmentBucket::Pending => ("✦", Color::Green),
-                AssignmentBucket::LateAllowed => ("◷", Color::Yellow),
-                AssignmentBucket::Overdue => ("✕", Color::Red),
-                _ => ("·", Color::Gray),
-            };
-            let counter = if list.len() > 1 {
-                format!("{}/{} ", idx + 1, list.len())
-            } else {
-                String::new()
-            };
-            let course_part = format!("{icon} {} · ", item.course);
-            let suffix = format!(" · {} ({})", item.time_to_submit, item.due_str);
-            let avail_title = width.saturating_sub(
-                counter.chars().count() + course_part.chars().count() + suffix.chars().count(),
-            );
-            let title = truncate(&item.title, avail_title);
-            Line::from(vec![
-                Span::styled(counter, Style::default().fg(Color::DarkGray)),
-                Span::styled(course_part, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::raw(title),
-                Span::styled(suffix, Style::default().fg(bucket_color)),
-            ])
+
+            let start = window_start(selected_idx, list.len(), LIST_ROWS);
+            list.iter()
+                .enumerate()
+                .skip(start)
+                .take(LIST_ROWS)
+                .map(|(i, item)| {
+                    let is_sel = i == selected_idx;
+                    let pointer = if is_sel { " ▸ " } else { "   " };
+                    let (icon, bucket_color) = match item.bucket {
+                        AssignmentBucket::Pending => ("✦", Color::Green),
+                        AssignmentBucket::LateAllowed => ("◷", Color::Yellow),
+                        AssignmentBucket::Overdue => ("✕", Color::Red),
+                        _ => ("·", Color::Gray),
+                    };
+                    let course_part = format!("{icon} {} · ", item.course);
+                    let suffix = format!(" · {} ({})", item.time_to_submit, item.due_str);
+                    let avail = width.saturating_sub(
+                        pointer.chars().count() + course_part.chars().count() + suffix.chars().count(),
+                    );
+                    let title = truncate(&item.title, avail);
+                    let title_style = if is_sel {
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+                    let line = Line::from(vec![
+                        Span::styled(pointer, Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+                        Span::styled(course_part, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::styled(title, title_style),
+                        Span::styled(suffix, Style::default().fg(bucket_color)),
+                    ]);
+                    (line, is_sel)
+                })
+                .collect()
         }
         Tab::Attendance => {
             if attendance.is_empty() {
-                return Line::from(Span::styled("· no attendance loaded", Style::default().fg(Color::DarkGray)));
+                return vec![(
+                    Line::from(Span::styled(" · No attendance records loaded", Style::default().fg(Color::DarkGray))),
+                    false,
+                )];
             }
-            let rec = &attendance[idx];
-            let pct = rec
-                .percent()
-                .map(|p| format!("{p:.1}%"))
-                .unwrap_or_else(|| "—".to_string());
-            let (margin, margin_color) = if !rec.counted() {
-                ("· IAM".to_string(), Color::DarkGray)
-            } else if rec.is_below(min_att) {
-                let m = match rec.must_attend(min_att) {
-                    Some(n) => format!("! need {n}"),
-                    None => "! unreachable".to_string(),
-                };
-                (m, Color::Red)
-            } else {
-                let m = match rec.can_miss(min_att) {
-                    Some(n) => format!("✓ miss {n}"),
-                    None => "✓ ok".to_string(),
-                };
-                (m, Color::Green)
-            };
-            let counter = if attendance.len() > 1 {
-                format!("{}/{} ", idx + 1, attendance.len())
-            } else {
-                String::new()
-            };
-            let code_part = format!("◈ {} ", rec.code);
-            let stats = format!(
-                " · {}/{} ({pct}) · {margin}",
-                rec.attended.format_compact(),
-                rec.total.format_compact()
-            );
-            let avail_name = width.saturating_sub(
-                counter.chars().count() + code_part.chars().count() + stats.chars().count(),
-            );
-            let name = truncate(&rec.name, avail_name);
-            Line::from(vec![
-                Span::styled(counter, Style::default().fg(Color::DarkGray)),
-                Span::styled(code_part, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::raw(name),
-                Span::styled(stats, Style::default().fg(margin_color)),
-            ])
+            let start = window_start(selected_idx, attendance.len(), LIST_ROWS);
+            attendance
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(LIST_ROWS)
+                .map(|(i, rec)| {
+                    let is_sel = i == selected_idx;
+                    let pointer = if is_sel { " ▸ " } else { "   " };
+                    let pct = rec
+                        .percent()
+                        .map(|p| format!("{p:.1}%"))
+                        .unwrap_or_else(|| "—".to_string());
+                    let margin_color = if !rec.counted() {
+                        Color::DarkGray
+                    } else if rec.is_below(min_att) {
+                        Color::Red
+                    } else {
+                        Color::Green
+                    };
+                    let margin = rec.margin_phrase(min_att);
+                    let code_part = format!("◈ {} ", rec.code);
+                    let stats = format!(
+                        " · {}/{} ({pct}) · {margin}",
+                        rec.attended.format_compact(),
+                        rec.total.format_compact()
+                    );
+                    let avail = width.saturating_sub(
+                        pointer.chars().count() + code_part.chars().count() + stats.chars().count(),
+                    );
+                    let name = truncate(&rec.name, avail);
+                    let name_style = if is_sel {
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+                    let line = Line::from(vec![
+                        Span::styled(pointer, Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+                        Span::styled(code_part, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::styled(name, name_style),
+                        Span::styled(stats, Style::default().fg(margin_color)),
+                    ]);
+                    (line, is_sel)
+                })
+                .collect()
         }
     }
+}
+
+fn window_start(selected: usize, total: usize, height: usize) -> usize {
+    if total <= height {
+        return 0;
+    }
+    let half = height / 2;
+    selected.saturating_sub(half).min(total - height)
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {

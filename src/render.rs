@@ -1,4 +1,4 @@
-use crate::attendance::AttendanceRecord;
+use crate::attendance::{AttendanceRecord, overall_summary};
 use crate::models::{Assignment, AssignmentBucket, Site};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -138,22 +138,41 @@ pub fn print_attendance_table(
                 must_attend: r.must_attend(minimum),
             })
             .collect();
+        let overall = overall_summary(records).map(|o| serde_json::json!({
+            "classes": o.total.as_f64(),
+            "attended": o.attended.as_f64(),
+            "percent": o.percent().map(|p| (p * 100.0).round() / 100.0),
+            "below_minimum": o.is_below(minimum),
+            "can_miss": o.can_miss(minimum),
+            "must_attend": o.must_attend(minimum),
+        }));
         let payload = serde_json::json!({
             "semester": semester,
             "minimum": minimum,
+            "overall": overall,
             "attendance": items,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
 
-    println!("AUMS · Semester {semester} · min {minimum}%");
+    let overall_line = overall_summary(records).map(|o| {
+        let pct = o.percent().map(|p| format!("{p:.1}%")).unwrap_or_else(|| "—".into());
+        format!(
+            " · Overall {}/{} ({pct}) · {}",
+            o.attended.format_compact(),
+            o.total.format_compact(),
+            o.margin_phrase(minimum)
+        )
+    }).unwrap_or_default();
+
+    println!("AUMS · Semester {semester} · min {minimum}%{overall_line}");
     if records.is_empty() {
         println!("No attendance records.");
         return Ok(());
     }
     println!(
-        "{:<10} {:<6} {:>10} {:>8}  {:<14} NAME",
+        "{:<10} {:<6} {:>10} {:>8}  {:<22} NAME",
         "COURSE", "TYPE", "ATT/TOT", "PCT", "MARGIN"
     );
     for r in records {
@@ -166,21 +185,9 @@ pub fn print_attendance_table(
             .percent()
             .map(|p| format!("{p:.1}%"))
             .unwrap_or_else(|| "—".to_string());
-        let margin = if !r.counted() {
-            "not counted".to_string()
-        } else if r.is_below(minimum) {
-            match r.must_attend(minimum) {
-                Some(n) => format!("must attend {n}"),
-                None => "unreachable".to_string(),
-            }
-        } else {
-            match r.can_miss(minimum) {
-                Some(n) => format!("can miss {n}"),
-                None => "ok".to_string(),
-            }
-        };
+        let margin = r.margin_phrase(minimum);
         println!(
-            "{:<10} {:<6} {:>10} {:>8}  {:<14} {}",
+            "{:<10} {:<6} {:>10} {:>8}  {:<22} {}",
             r.code, r.kind, att_tot, pct, margin, r.name
         );
     }
@@ -205,4 +212,78 @@ pub fn print_courses_table(site_map: &HashMap<String, Site>, assignments: &[Assi
         };
         println!("{:<12} {:>11}  {}", s.code(), cnt, section);
     }
+}
+
+pub fn notify_assignments(
+    assignments: &[Assignment],
+    site_map: &HashMap<String, Site>,
+    now: DateTime<Utc>,
+) {
+    let pending: Vec<&Assignment> = assignments
+        .iter()
+        .filter(|a| a.bucket(now) == AssignmentBucket::Pending)
+        .collect();
+    let late: Vec<&Assignment> = assignments
+        .iter()
+        .filter(|a| a.bucket(now) == AssignmentBucket::LateAllowed)
+        .collect();
+    let overdue: Vec<&Assignment> = assignments
+        .iter()
+        .filter(|a| a.bucket(now) == AssignmentBucket::Overdue)
+        .collect();
+
+    if pending.is_empty() && late.is_empty() && overdue.is_empty() {
+        return;
+    }
+
+    let summary = format!(
+        "AUMS: {} pending, {} late ok, {} overdue",
+        pending.len(),
+        late.len(),
+        overdue.len()
+    );
+    let mut lines = Vec::new();
+    for a in pending.iter().chain(late.iter()).take(4) {
+        let code = site_map.get(&a.site_id).map(Site::code).unwrap_or(&a.site_id);
+        lines.push(format!("• {code}: {} ({})", a.title, a.time_to_submit(now)));
+    }
+    let urgency = if !overdue.is_empty() || !late.is_empty() {
+        "critical"
+    } else {
+        "normal"
+    };
+    send_desktop_notification(&summary, &lines.join("\n"), urgency);
+}
+
+pub fn notify_attendance(semester: &str, records: &[AttendanceRecord], minimum: u32) {
+    let low: Vec<&AttendanceRecord> = records
+        .iter()
+        .filter(|r| r.counted() && r.is_below(minimum))
+        .collect();
+    let overall = overall_summary(records);
+
+    let title = if low.is_empty() {
+        format!("AUMS Attendance (S{semester}): All >= {minimum}%")
+    } else {
+        format!("AUMS Attendance Alert (S{semester}): {} below {minimum}%", low.len())
+    };
+
+    let mut lines = Vec::new();
+    if let Some(o) = overall {
+        let pct = o.percent().map(|p| format!("{p:.1}%")).unwrap_or_else(|| "—".into());
+        lines.push(format!("Overall: {pct} ({})", o.margin_phrase(minimum)));
+    }
+    for r in low.iter().take(4) {
+        let pct = r.percent().map(|p| format!("{p:.1}%")).unwrap_or_else(|| "—".into());
+        lines.push(format!("• {} ({pct}): {}", r.code, r.margin_phrase(minimum)));
+    }
+
+    let urgency = if low.is_empty() { "normal" } else { "critical" };
+    send_desktop_notification(&title, &lines.join("\n"), urgency);
+}
+
+fn send_desktop_notification(summary: &str, body: &str, urgency: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["-a", "aums", "-u", urgency, summary, body])
+        .status();
 }

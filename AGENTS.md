@@ -25,3 +25,5 @@ Rust CLI & 3-line inline interactive TUI for Amrita University AUMS (CAS + Sakai
 - [x] Implemented `src/main.rs` (`clap` CLI with `aums`, `aums a` / `attendance`, `login`, `logout`, `courses`, `doctor`)
 - [x] Added `README.md` and unit tests (`cargo test` — 3/3 passing, `cargo clippy -- -D warnings` — 0 warnings, `cargo build --release` — clean)
 - [x] Polished 3-line inline TUI with minimal icons & contextual controls, trimmed Cargo dependencies, and refactored to idiomatic Rust 2024 (`let`-chains, `AssignmentFilter`, shared `fetch_assignments_enriched`)
+- [x] Upgraded TUI to `fzf`-style 9-line inline drawer (`Viewport::Inline(9)`) with dark background tint, selection highlight bar, natural phrases (`can miss N classes`, `due in ...`), and overall attendance margin (`overall_summary`)
+- [x] Added `--notify` (`notify-send`) and `aums schedule enable/disable/status` systemd user timer management

@@ -65,6 +65,12 @@ impl Frac {
             format!("{:.1}", self.as_f64())
         }
     }
+
+    pub fn checked_add(self, rhs: Self) -> Self {
+        let num = self.num * rhs.den + rhs.num * self.den;
+        let den = self.den * rhs.den;
+        Self::new(num, den).unwrap_or(self)
+    }
 }
 
 fn gcd(mut a: i64, mut b: i64) -> i64 {
@@ -139,6 +145,50 @@ impl AttendanceRecord {
         let ceil_val = (gap_num + denom - 1) / denom;
         Some(ceil_val.max(0) as i64)
     }
+
+    pub fn margin_phrase(&self, minimum: u32) -> String {
+        if !self.counted() {
+            return "IAM (not counted)".to_string();
+        }
+        if self.is_below(minimum) {
+            match self.must_attend(minimum) {
+                Some(1) => "must attend 1 class".to_string(),
+                Some(n) => format!("must attend {n} classes"),
+                None => "target unreachable".to_string(),
+            }
+        } else {
+            match self.can_miss(minimum) {
+                Some(1) => "can miss 1 class".to_string(),
+                Some(n) => format!("can miss {n} classes"),
+                None => "on track".to_string(),
+            }
+        }
+    }
+}
+
+pub fn overall_summary(records: &[AttendanceRecord]) -> Option<AttendanceRecord> {
+    let mut total = Frac::new(0, 1).ok()?;
+    let mut attended = Frac::new(0, 1).ok()?;
+    let mut count = 0usize;
+
+    for r in records.iter().filter(|r| r.counted()) {
+        total = total.checked_add(r.total);
+        attended = attended.checked_add(r.attended);
+        count += 1;
+    }
+
+    if count == 0 || total.num == 0 {
+        return None;
+    }
+
+    Some(AttendanceRecord {
+        code: "OVERALL".to_string(),
+        name: "All Counted Courses".to_string(),
+        kind: "Summary".to_string(),
+        period: String::new(),
+        total,
+        attended,
+    })
 }
 
 pub struct AttendanceForm {
@@ -323,6 +373,13 @@ mod tests {
             attended: Frac::parse("0").unwrap(),
         };
         assert!(!iam.counted());
+
+        let overall = overall_summary(&[rec, low, iam]).unwrap();
+        assert_eq!(overall.total, Frac::parse("52").unwrap());
+        assert_eq!(overall.attended, Frac::parse("40").unwrap());
+        assert!(!overall.is_below(75));
+        assert_eq!(overall.can_miss(75), Some(1));
+        assert_eq!(overall.margin_phrase(75), "can miss 1 class");
     }
 
     #[test]

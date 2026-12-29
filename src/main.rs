@@ -11,7 +11,10 @@ use crate::config::{
     keyring_has_password, keyring_save_password, load_config, save_config, session_path,
 };
 use crate::models::AssignmentBucket;
-use crate::render::{print_assignments_table, print_attendance_table, print_courses_table};
+use crate::render::{
+    notify_assignments, notify_attendance, print_assignments_table, print_attendance_table,
+    print_courses_table,
+};
 use crate::tui::{Tab, run_inline_tui};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -49,6 +52,10 @@ struct Cli {
     /// Only reuse cached session; never log in
     #[arg(long, global = true)]
     reuse_only: bool,
+
+    /// Send a desktop notification (via notify-send)
+    #[arg(long, global = true)]
+    notify: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -124,6 +131,26 @@ enum Commands {
 
     /// Check configuration, OS keyring, session, and AUMS connectivity
     Doctor,
+
+    /// Manage daily systemd notification schedule (17:30 IST)
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScheduleAction {
+    /// Enable daily assignment & attendance notification timers
+    Enable {
+        /// Time in HH:MM format (default: 17:30)
+        #[arg(long, default_value = "17:30")]
+        time: String,
+    },
+    /// Disable and remove the daily notification timers
+    Disable,
+    /// Show timer status
+    Status,
 }
 
 #[tokio::main]
@@ -149,14 +176,14 @@ async fn run(cli: Cli) -> Result<()> {
         .parse()
         .with_context(|| format!("invalid timezone {:?}", config.timezone))?;
 
-    let use_tui = !cli.plain && !cli.json && io::stdout().is_terminal();
+    let use_tui = !cli.plain && !cli.json && !cli.notify && io::stdout().is_terminal();
 
     match cli.command {
         None => {
             if use_tui {
                 run_inline_tui(config, cli.config, tz, Tab::Pending, cli.reuse_only).await?;
             } else {
-                cmd_assignments(&config, cfg_path, tz, false, None, None, false, cli.json, cli.reuse_only).await?;
+                cmd_assignments(&config, cfg_path, tz, false, None, None, false, cli.json, cli.reuse_only, cli.notify).await?;
             }
         }
         Some(Commands::Assignments {
@@ -178,6 +205,7 @@ async fn run(cli: Cli) -> Result<()> {
                     refresh,
                     cli.json,
                     cli.reuse_only,
+                    cli.notify,
                 )
                 .await?;
             }
@@ -186,7 +214,7 @@ async fn run(cli: Cli) -> Result<()> {
             if use_tui && semester.is_none() && min.is_none() {
                 run_inline_tui(config, cli.config, tz, Tab::Attendance, cli.reuse_only).await?;
             } else {
-                cmd_attendance(&config, cfg_path, semester.as_deref(), min, cli.json, cli.reuse_only).await?;
+                cmd_attendance(&config, cfg_path, semester.as_deref(), min, cli.json, cli.reuse_only, cli.notify).await?;
             }
         }
         Some(Commands::Courses { refresh }) => {
@@ -219,6 +247,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Some(Commands::Doctor) => {
             cmd_doctor(&config, cfg_path).await?;
+        }
+        Some(Commands::Schedule { action }) => {
+            cmd_schedule(action)?;
         }
     }
 
@@ -288,6 +319,7 @@ async fn cmd_assignments(
     refresh: bool,
     as_json: bool,
     reuse_only: bool,
+    send_notify: bool,
 ) -> Result<()> {
     let cfg_path_buf = cfg_path.map(PathBuf::from);
     let client = authenticated_client(config, cfg_path_buf.as_ref(), reuse_only, false).await?;
@@ -310,6 +342,10 @@ async fn cmd_assignments(
         });
     }
 
+    if send_notify {
+        notify_assignments(&selected, &site_map, now);
+    }
+
     print_assignments_table(&selected, &site_map, now, tz, as_json)
 }
 
@@ -320,6 +356,7 @@ async fn cmd_attendance(
     min: Option<u32>,
     as_json: bool,
     reuse_only: bool,
+    send_notify: bool,
 ) -> Result<()> {
     let minimum = min.unwrap_or(config.min_attendance);
     let cfg_path_buf = cfg_path.map(PathBuf::from);
@@ -333,6 +370,10 @@ async fn cmd_attendance(
         }
         Err(e) => return Err(e.into()),
     };
+
+    if send_notify {
+        notify_attendance(&sem, &records, minimum);
+    }
 
     print_attendance_table(&sem, &records, minimum, as_json)
 }
@@ -410,5 +451,58 @@ async fn cmd_doctor(config: &Config, cfg_path: Option<&std::path::Path>) -> Resu
     let client = AumsClient::new(config.clone())?;
     let valid = client.load_cached_session().await;
     println!("Valid:    {}", if valid { "yes (authenticated)" } else { "no" });
+    Ok(())
+}
+
+fn cmd_schedule(action: ScheduleAction) -> Result<()> {
+    let systemd_dir = dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from(".config"))
+        .join("systemd/user");
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("aums"))
+        .display()
+        .to_string();
+
+    match action {
+        ScheduleAction::Enable { time } => {
+            std::fs::create_dir_all(&systemd_dir)?;
+            let service = format!(
+                "[Unit]\nDescription=Daily AUMS assignment & attendance notification\n\n\
+                [Service]\nType=oneshot\nExecStart={exe} --plain --notify assignments\n\
+                ExecStart={exe} --plain --notify attendance\n"
+            );
+            let timer = format!(
+                "[Unit]\nDescription=Daily AUMS notification timer\n\n\
+                [Timer]\nOnCalendar=*-*-* {time}:00\nPersistent=true\n\n\
+                [Install]\nWantedBy=timers.target\n"
+            );
+            std::fs::write(systemd_dir.join("aums-notify.service"), service)?;
+            std::fs::write(systemd_dir.join("aums-notify.timer"), timer)?;
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+            let status = std::process::Command::new("systemctl")
+                .args(["--user", "enable", "--now", "aums-notify.timer"])
+                .status()?;
+            anyhow::ensure!(status.success(), "systemctl enable failed");
+            println!("Enabled daily AUMS notification timer at {time}.");
+        }
+        ScheduleAction::Disable => {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "disable", "--now", "aums-notify.timer"])
+                .status();
+            let _ = std::fs::remove_file(systemd_dir.join("aums-notify.service"));
+            let _ = std::fs::remove_file(systemd_dir.join("aums-notify.timer"));
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+            println!("Disabled and removed AUMS notification timer.");
+        }
+        ScheduleAction::Status => {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "list-timers", "aums-notify*"])
+                .status();
+        }
+    }
     Ok(())
 }

@@ -259,7 +259,7 @@ impl Assignment {
         }
     }
 
-    /// Compact human-readable time-to-submit string.
+    /// Human-readable time-to-submit phrase.
     pub fn time_to_submit(&self, now: DateTime<Utc>) -> String {
         match self.bucket(now) {
             AssignmentBucket::Submitted => self
@@ -269,21 +269,21 @@ impl Assignment {
                 .to_string(),
             AssignmentBucket::Closed => "closed".to_string(),
             AssignmentBucket::Pending => match self.due {
-                Some(due) => format!("in {}", format_duration(due - now)),
-                None => "open (no due)".to_string(),
+                Some(due) => format!("due in {}", format_duration(due - now)),
+                None => "open (no due date)".to_string(),
             },
             AssignmentBucket::LateAllowed => {
                 if let Some(cutoff) = self.close_at.or(self.drop_at).filter(|c| *c > now) {
-                    format!("late · {} left", format_duration(cutoff - now))
+                    format!("late · {} left to submit", format_duration(cutoff - now))
                 } else if let Some(due) = self.due {
-                    format!("late +{} (ok)", format_duration(now - due))
+                    format!("late by {} (still open)", format_duration(now - due))
                 } else {
-                    "late ok".to_string()
+                    "late submission open".to_string()
                 }
             }
             AssignmentBucket::Overdue => match self.due {
-                Some(due) => format!("overdue {}", format_duration(now - due)),
-                None => "overdue".to_string(),
+                Some(due) => format!("overdue by {} (closed)", format_duration(now - due)),
+                None => "overdue (closed)".to_string(),
             },
         }
     }
@@ -417,14 +417,14 @@ mod tests {
         let now = Utc::now();
         let pending = sample_assignment("OPEN", 24, Some(48));
         assert_eq!(pending.bucket(now), AssignmentBucket::Pending);
-        assert!(pending.time_to_submit(now).starts_with("in "));
+        assert!(pending.time_to_submit(now).starts_with("due in "));
 
         let late_ok = sample_assignment("OPEN", -5, Some(12));
         assert_eq!(late_ok.bucket(now), AssignmentBucket::LateAllowed);
-        assert!(late_ok.time_to_submit(now).contains("left"));
+        assert!(late_ok.time_to_submit(now).contains("left to submit"));
 
         let overdue = sample_assignment("CLOSED", -10, Some(-2));
         assert_eq!(overdue.bucket(now), AssignmentBucket::Overdue);
-        assert!(overdue.time_to_submit(now).starts_with("overdue"));
+        assert!(overdue.time_to_submit(now).starts_with("overdue by "));
     }
 }
