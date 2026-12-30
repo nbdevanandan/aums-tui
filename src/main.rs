@@ -102,9 +102,13 @@ enum Commands {
     #[command(visible_alias = "m")]
     Marks,
 
-    /// Show grades and GPA for the current semester
+    /// Show grades and GPA for a semester (default: current)
     #[command(visible_alias = "g")]
-    Grades,
+    Grades {
+        /// Semester number (default: current semester)
+        #[arg(short, long)]
+        semester: Option<String>,
+    },
 
     /// List courses and assignment counts
     #[command(visible_alias = "c")]
@@ -188,7 +192,7 @@ async fn main() {
             None | Some(Commands::Assignments { .. })
                 | Some(Commands::Attendance { .. })
                 | Some(Commands::Marks)
-                | Some(Commands::Grades)
+                | Some(Commands::Grades { semester: None })
         );
 
     init_logging(cli.verbose, will_tui);
@@ -298,11 +302,18 @@ async fn run(cli: Cli) -> Result<()> {
                 cmd_marks(&config, cfg_path, cli.json, cli.reuse_only).await?;
             }
         }
-        Some(Commands::Grades) => {
-            if use_tui {
+        Some(Commands::Grades { semester }) => {
+            if use_tui && semester.is_none() {
                 run_inline_tui(config, cli.config, tz, Tab::Grades, cli.reuse_only).await?;
             } else {
-                cmd_grades(&config, cfg_path, cli.json, cli.reuse_only).await?;
+                cmd_grades(
+                    &config,
+                    cfg_path,
+                    semester.as_deref(),
+                    cli.json,
+                    cli.reuse_only,
+                )
+                .await?;
             }
         }
         Some(Commands::Courses { refresh }) => {
@@ -496,17 +507,18 @@ async fn cmd_marks(
 async fn cmd_grades(
     config: &Config,
     cfg_path: Option<&std::path::Path>,
+    semester: Option<&str>,
     as_json: bool,
     reuse_only: bool,
 ) -> Result<()> {
     let cfg_path_buf = cfg_path.map(PathBuf::from);
     let client = authenticated_client(config, cfg_path_buf.as_ref(), reuse_only, false).await?;
 
-    let report = match client.get_grades().await {
+    let report = match client.get_grades(semester).await {
         Ok(report) => report,
         Err(AumsError::PortalExpired) if !reuse_only => {
             let fresh = authenticated_client(config, cfg_path_buf.as_ref(), false, true).await?;
-            fresh.get_grades().await?
+            fresh.get_grades(semester).await?
         }
         Err(e) => return Err(e.into()),
     };

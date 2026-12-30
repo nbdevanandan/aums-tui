@@ -6,8 +6,8 @@ Fast Rust CLI and 9-line inline interactive TUI for Amrita University AUMS (CAS 
 
 - **9-line inline TUI** (`ratatui` `Viewport::Inline(9)`): renders directly below the cursor without taking over the screen.
 - **Assignment tracking**: `Pending`, `Late OK` (past due, late submission still allowed), and `Overdue` (closed), with exact time-to-submit countdowns.
-- **Attendance tracking**: `can miss N` / `must attend N` margins using exact rational math, ignoring `IAM` rows.
-- **Current-semester marks and grades**: published marks matrix and grades with SGPA/CGPA (when available), in CLI tables/JSON and TUI tabs.
+- **Attendance tracking**: current and previous semesters with `can miss N` / `must attend N` margins using exact rational math, ignoring `IAM` rows.
+- **Marks and grades**: current-semester published marks matrix, plus current and previous semester grades with SGPA/CGPA (when available), in CLI tables/JSON and TUI tabs.
 - **Course overview**: list current courses with assignment counts.
 - **Remembered login**: stores password in the OS keyring (`keyring` crate) and caches session cookies (`0600`) in `~/.cache/aums-cli/session.json`. Automatically re-logins silently when sessions expire.
 - **Daily notifications**: manage a systemd user timer for assignment and attendance notifications at 17:30 IST.
@@ -20,8 +20,10 @@ Fast Rust CLI and 9-line inline interactive TUI for Amrita University AUMS (CAS 
 aums                        # Pending, late-allowed, and overdue assignments (TUI in a TTY)
 aums assignments             # Same as default [alias: as]
 aums attendance              # Attendance and how many classes you can miss [alias: a]
+aums attendance -s 4         # Attendance for a specific/previous semester
 aums marks                   # Current-semester published marks [alias: m]
 aums grades                  # Current-semester grades and GPA [alias: g]
+aums grades -s 4             # Grades and GPA for a specific/previous semester
 aums courses                 # Courses and assignment counts [alias: c]
 aums login                   # Log in, save keyring credentials, and cache session
 aums logout                  # Clear cached session; --forget-password also removes keyring password
@@ -38,7 +40,7 @@ aums -v                      # Enable verbose debug logging
 aums -h                      # Print command help
 ```
 
-`--plain`, `--json`, `--config`, `--reuse-only`, `--notify`, and `-v` are global options and can be used with subcommands. In non-interactive output contexts, the CLI prints tables unless `--json` is selected.
+`--plain`, `--json`, `--config`, `--reuse-only`, `--notify`, and `-v` are global options and can be used with subcommands. In non-interactive output contexts, the CLI prints tables unless `--json` is selected. In the TUI, press `s` on the Attendance or Grades tab to open the semester picker with available semesters, or use `[` / `]` to step to the previous/next semester.
 
 ## Build & Install
 

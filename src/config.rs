@@ -420,9 +420,13 @@ pub struct DashboardCache {
     pub semester: String,
     pub attendance: Vec<AttendanceRecord>,
     #[serde(default)]
+    pub attendance_semesters: Vec<String>,
+    #[serde(default)]
     pub marks: Option<MarksReport>,
     #[serde(default)]
     pub grades: Option<GradesReport>,
+    #[serde(default)]
+    pub grades_semesters: Vec<String>,
 }
 
 pub fn load_dashboard_cache() -> Option<DashboardCache> {
