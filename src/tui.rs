@@ -95,10 +95,20 @@ enum InputMode {
         buf: String,
         enabled: bool,
     },
+    Semester {
+        tab: Tab,
+        buf: String,
+    },
 }
 
 enum WorkerCmd {
     Refresh,
+    LoadAttendance {
+        semester: String,
+    },
+    LoadGrades {
+        semester: String,
+    },
     Login {
         username: String,
         password: String,
@@ -120,9 +130,20 @@ enum TuiMsg {
         late_ok: Vec<AssignmentView>,
         overdue: Vec<AssignmentView>,
         attendance: Vec<AttendanceRecord>,
+        attendance_semesters: Vec<String>,
         marks: Option<Box<MarksReport>>,
         grades: Option<Box<GradesReport>>,
+        grades_semesters: Vec<String>,
         semester: String,
+        synced_at: String,
+    },
+    AttendanceLoaded {
+        semester: String,
+        records: Vec<AttendanceRecord>,
+        synced_at: String,
+    },
+    GradesLoaded {
+        report: Box<GradesReport>,
         synced_at: String,
     },
 }
@@ -175,8 +196,10 @@ pub async fn run_inline_tui(
     let mut late_ok: Vec<AssignmentView> = Vec::new();
     let mut overdue: Vec<AssignmentView> = Vec::new();
     let mut attendance: Vec<AttendanceRecord> = Vec::new();
+    let mut attendance_semesters: Vec<String> = Vec::new();
     let mut marks: Option<MarksReport> = None;
     let mut grades: Option<GradesReport> = None;
+    let mut grades_semesters: Vec<String> = Vec::new();
     let mut semester = String::new();
     let mut sched: ScheduleState = schedule::current_state();
     let mut status_badge = "◌ connecting".to_string();
@@ -194,9 +217,11 @@ pub async fn run_inline_tui(
         late_ok = l;
         overdue = o;
         attendance = cached.attendance;
+        attendance_semesters = cached.attendance_semesters;
         semester = cached.semester;
         marks = cached.marks;
         grades = cached.grades;
+        grades_semesters = cached.grades_semesters;
         let cached_at = DateTime::from_timestamp(cached.saved_at, 0)
             .map(|dt| dt.with_timezone(&tz).format("%H:%M").to_string())
             .unwrap_or_else(|| "cached".to_string());
@@ -307,6 +332,41 @@ pub async fn run_inline_tui(
                         Span::styled(format!("{buf}_"), Style::default().fg(Color::Yellow)),
                     ])
                 }
+                InputMode::Semester { tab, buf } => {
+                    let (label, current, options) = match tab {
+                        Tab::Attendance => (
+                            "Attendance",
+                            semester.as_str(),
+                            attendance_semesters.as_slice(),
+                        ),
+                        Tab::Grades => (
+                            "Grades",
+                            grades
+                                .as_ref()
+                                .map_or("", |report| report.semester.as_str()),
+                            grades_semesters.as_slice(),
+                        ),
+                        _ => ("Semester", "", &[][..]),
+                    };
+                    let current_txt = if current.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · current {current}")
+                    };
+                    Line::from(vec![
+                        Span::styled(
+                            format!(" ◈ {label} "),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("semester [{}{current_txt}]: ", options.join(",")),
+                            Style::default().fg(Color::Gray),
+                        ),
+                        Span::styled(format!("{buf}_"), Style::default().fg(Color::Yellow)),
+                    ])
+                }
                 InputMode::Normal => {
                     if let Some(err) = &error_line {
                         Line::from(Span::styled(
@@ -320,8 +380,11 @@ pub async fn run_inline_tui(
                             &late_ok,
                             &overdue,
                             &attendance,
+                            &attendance_semesters,
+                            &semester,
                             marks.as_ref(),
                             grades.as_ref(),
+                            &grades_semesters,
                             config.min_attendance,
                             indices[active_tab as usize],
                             width,
@@ -372,24 +435,36 @@ pub async fn run_inline_tui(
                 marks.as_ref(),
                 grades.as_ref(),
             );
+            let semester_hint = match active_tab {
+                Tab::Attendance if attendance_semesters.len() > 1 => " · s semester",
+                Tab::Grades if grades_semesters.len() > 1 => " · s semester",
+                _ => "",
+            };
             let hint = match &input_mode {
                 InputMode::Normal => {
                     if error_line.is_some() {
-                        " r retry · l login · c campus · q quit"
+                        " r retry · l login · c campus · q quit".to_string()
                     } else if active_tab == Tab::Schedule {
-                        " ←→ tab · ↑↓ select · enter toggle/edit · q quit"
+                        " ←→ tab · ↑↓ select · enter toggle/edit · q quit".to_string()
                     } else if cur_len > 1 {
-                        " ←→ tab · ↑↓ select · r sync · c campus · l login · q quit"
+                        format!(
+                            " ←→ tab · ↑↓ select{semester_hint} · r sync · c campus · l login · q quit"
+                        )
                     } else {
-                        " ←→ tab · r sync · c campus · l login · q quit"
+                        format!(" ←→ tab{semester_hint} · r sync · c campus · l login · q quit")
                     }
                 }
-                InputMode::Schedule { .. } => " enter enable/save · d disable · esc cancel",
-                _ => " enter submit · esc cancel",
+                InputMode::Schedule { .. } => {
+                    " enter enable/save · d disable · esc cancel".to_string()
+                }
+                InputMode::Semester { .. } => {
+                    " enter switch semester · esc cancel".to_string()
+                }
+                _ => " enter submit · esc cancel".to_string(),
             };
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    truncate(hint, width),
+                    truncate(&hint, width),
                     Style::default().fg(Color::DarkGray),
                 )),
                 rows[3],
@@ -426,8 +501,10 @@ pub async fn run_inline_tui(
                         late_ok: l,
                         overdue: o,
                         attendance: a,
+                        attendance_semesters: att_sems,
                         marks: m,
                         grades: g,
+                        grades_semesters: grade_sems,
                         semester: sem,
                         synced_at,
                     } => {
@@ -435,8 +512,10 @@ pub async fn run_inline_tui(
                         late_ok = l;
                         overdue = o;
                         attendance = a;
+                        attendance_semesters = att_sems;
                         marks = m.map(|report| *report);
                         grades = g.map(|report| *report);
+                        grades_semesters = grade_sems;
                         semester = sem;
                         error_line = None;
                         status_badge = format!("● {synced_at}");
@@ -449,6 +528,26 @@ pub async fn run_inline_tui(
                             marks_len(marks.as_ref()),
                             grades.as_ref().map_or(0, |report| report.grades.len()),
                         );
+                    }
+                    TuiMsg::AttendanceLoaded {
+                        semester: sem,
+                        records: a,
+                        synced_at,
+                    } => {
+                        semester = sem;
+                        attendance = a;
+                        indices[Tab::Attendance as usize] = 0;
+                        error_line = None;
+                        status_badge = format!("● {synced_at}");
+                    }
+                    TuiMsg::GradesLoaded {
+                        report,
+                        synced_at,
+                    } => {
+                        grades = Some(*report);
+                        indices[Tab::Grades as usize] = 0;
+                        error_line = None;
+                        status_badge = format!("● {synced_at}");
                     }
                 }
             }
@@ -569,6 +668,41 @@ pub async fn run_inline_tui(
                         KeyCode::Char(c) if c.is_ascii_digit() || c == ':' => buf.push(c),
                         _ => {}
                     },
+                    InputMode::Semester { tab, buf } => match key.code {
+                        KeyCode::Esc => input_mode = InputMode::Normal,
+                        KeyCode::Backspace => { buf.pop(); }
+                        KeyCode::Enter => {
+                            let wanted = buf.trim().to_string();
+                            let target_tab = *tab;
+                            input_mode = InputMode::Normal;
+                            if !wanted.is_empty() {
+                                let options = match target_tab {
+                                    Tab::Attendance => attendance_semesters.clone(),
+                                    Tab::Grades => grades_semesters.clone(),
+                                    _ => Vec::new(),
+                                };
+                                if options.iter().any(|label| label == &wanted) {
+                                    error_line = None;
+                                    status_badge = "◌ syncing".to_string();
+                                    let cmd = match target_tab {
+                                        Tab::Attendance => {
+                                            WorkerCmd::LoadAttendance { semester: wanted }
+                                        }
+                                        Tab::Grades => WorkerCmd::LoadGrades { semester: wanted },
+                                        _ => unreachable!(),
+                                    };
+                                    let _ = cmd_tx.send(cmd).await;
+                                } else {
+                                    error_line = Some(format!(
+                                        "Unknown semester {wanted:?}. Available: {}",
+                                        options.join(", ")
+                                    ));
+                                }
+                            }
+                        }
+                        KeyCode::Char(c) if c.is_ascii_alphanumeric() => buf.push(c),
+                        _ => {}
+                    },
                     InputMode::Normal => match key.code {
                         KeyCode::Char('q') | KeyCode::Esc => break,
                         KeyCode::Tab | KeyCode::Right => active_tab = active_tab.next(),
@@ -631,6 +765,50 @@ pub async fn run_inline_tui(
                             if len > 0 {
                                 let idx = &mut indices[active_tab as usize];
                                 *idx = if *idx == 0 { len - 1 } else { *idx - 1 };
+                            }
+                        }
+                        KeyCode::Char(c @ ('[' | ']'))
+                            if matches!(active_tab, Tab::Attendance | Tab::Grades) =>
+                        {
+                            let delta = if c == '[' { -1 } else { 1 };
+                            let target = {
+                                let current_grades = grades
+                                    .as_ref()
+                                    .map_or("", |report| report.semester.as_str());
+                                let (options, current) = match active_tab {
+                                    Tab::Attendance => (&attendance_semesters, semester.as_str()),
+                                    Tab::Grades => (&grades_semesters, current_grades),
+                                    _ => unreachable!(),
+                                };
+                                neighbor_semester(options, current, delta)
+                            };
+                            if let Some(target) = target {
+                                error_line = None;
+                                status_badge = "◌ syncing".to_string();
+                                let cmd = match active_tab {
+                                    Tab::Attendance => {
+                                        WorkerCmd::LoadAttendance { semester: target }
+                                    }
+                                    Tab::Grades => WorkerCmd::LoadGrades { semester: target },
+                                    _ => unreachable!(),
+                                };
+                                let _ = cmd_tx.send(cmd).await;
+                            }
+                        }
+                        KeyCode::Char('s')
+                            if matches!(active_tab, Tab::Attendance | Tab::Grades) =>
+                        {
+                            let has_options = match active_tab {
+                                Tab::Attendance => attendance_semesters.len() > 1,
+                                Tab::Grades => grades_semesters.len() > 1,
+                                _ => false,
+                            };
+                            if has_options {
+                                error_line = None;
+                                input_mode = InputMode::Semester {
+                                    tab: active_tab,
+                                    buf: String::new(),
+                                };
                             }
                         }
                         KeyCode::Char('r') => {
@@ -838,8 +1016,11 @@ fn build_summary_line(
     late_ok: &[AssignmentView],
     overdue: &[AssignmentView],
     attendance: &[AttendanceRecord],
+    attendance_semesters: &[String],
+    attendance_semester: &str,
     marks: Option<&MarksReport>,
     grades: Option<&GradesReport>,
+    grades_semesters: &[String],
     min_att: u32,
     selected_idx: usize,
     width: usize,
@@ -884,6 +1065,8 @@ fn build_summary_line(
         };
         let mut text = if report.semester.is_empty() {
             " Grades".to_string()
+        } else if let Some(progress) = semester_progress(grades_semesters, &report.semester) {
+            format!(" Grades · Semester {} ({progress})", report.semester)
         } else {
             format!(" Grades · Semester {}", report.semester)
         };
@@ -928,8 +1111,17 @@ fn build_summary_line(
             } else {
                 String::new()
             };
+            let semester_prefix = if attendance_semester.is_empty() {
+                String::new()
+            } else if let Some(progress) =
+                semester_progress(attendance_semesters, attendance_semester)
+            {
+                format!(" Semester {attendance_semester} ({progress}) ·")
+            } else {
+                format!(" Semester {attendance_semester} ·")
+            };
             let text = format!(
-                " Overall: {}/{} ({pct}) · {phrase} (min {min_att}%){pos}",
+                "{semester_prefix} Overall: {}/{} ({pct}) · {phrase} (min {min_att}%){pos}",
                 overall.attended.format_compact(),
                 overall.total.format_compact()
             );
@@ -1344,6 +1536,27 @@ fn build_list_rows(
     }
 }
 
+fn semester_progress(options: &[String], current: &str) -> Option<String> {
+    if options.len() <= 1 {
+        return None;
+    }
+    let idx = options.iter().position(|label| label == current)?;
+    Some(format!("{}/{}", idx + 1, options.len()))
+}
+
+fn neighbor_semester(options: &[String], current: &str, delta: isize) -> Option<String> {
+    if options.is_empty() {
+        return None;
+    }
+    let next = match options.iter().position(|label| label == current) {
+        Some(idx) => (idx as isize + delta).clamp(0, options.len() as isize - 1) as usize,
+        None if delta < 0 => options.len() - 1,
+        None => 0,
+    };
+    let target = &options[next];
+    (target != current).then(|| target.clone())
+}
+
 fn window_start(selected: usize, total: usize, height: usize) -> usize {
     if total <= height {
         return 0;
@@ -1429,6 +1642,75 @@ async fn worker_loop(
                 }
                 fetch_and_send(&client, &config, tz, reuse_only, &msg_tx).await;
             }
+            WorkerCmd::LoadAttendance { semester } => {
+                let _ = msg_tx.send(TuiMsg::Status("◌ syncing".into())).await;
+                let result = match client.get_attendance(Some(&semester)).await {
+                    Ok(res) => Ok(res),
+                    Err(AumsError::PortalExpired) if !reuse_only => {
+                        if let Some(pw) = keyring_get_password(&config.username)
+                            && client
+                                .login_with_retries(&config.username, &pw, 3)
+                                .await
+                                .is_ok()
+                        {
+                            client.get_attendance(Some(&semester)).await
+                        } else {
+                            Err(AumsError::PortalExpired)
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Ok((sem, records)) => {
+                        let synced_at =
+                            Utc::now().with_timezone(&tz).format("%H:%M").to_string();
+                        let _ = msg_tx
+                            .send(TuiMsg::AttendanceLoaded {
+                                semester: sem,
+                                records,
+                                synced_at,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = msg_tx.send(TuiMsg::Error(e.to_string())).await;
+                    }
+                }
+            }
+            WorkerCmd::LoadGrades { semester } => {
+                let _ = msg_tx.send(TuiMsg::Status("◌ syncing".into())).await;
+                let result = match client.get_grades(Some(&semester)).await {
+                    Ok(report) => Ok(report),
+                    Err(AumsError::PortalExpired) if !reuse_only => {
+                        if let Some(pw) = keyring_get_password(&config.username)
+                            && client
+                                .login_with_retries(&config.username, &pw, 3)
+                                .await
+                                .is_ok()
+                        {
+                            client.get_grades(Some(&semester)).await
+                        } else {
+                            Err(AumsError::PortalExpired)
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Ok(report) => {
+                        let synced_at =
+                            Utc::now().with_timezone(&tz).format("%H:%M").to_string();
+                        let _ = msg_tx
+                            .send(TuiMsg::GradesLoaded {
+                                report: Box::new(report),
+                                synced_at,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = msg_tx.send(TuiMsg::Error(e.to_string())).await;
+                    }
+                }
+            }
             WorkerCmd::Refresh => {
                 let _ = msg_tx.send(TuiMsg::Status("◌ checking".into())).await;
                 if !client.load_cached_session().await {
@@ -1480,22 +1762,26 @@ async fn fetch_and_send(
 
     let (pending, late_ok, overdue) = bucket_views(&selected, &site_map, now, tz);
 
-    let (semester, attendance) = match client.get_attendance(None).await {
-        Ok(res) => res,
-        Err(AumsError::PortalExpired) if !reuse_only => {
-            if let Some(pw) = keyring_get_password(&config.username)
-                && client
-                    .login_with_retries(&config.username, &pw, 3)
-                    .await
-                    .is_ok()
-            {
-                client.get_attendance(None).await.unwrap_or_default()
-            } else {
-                (String::new(), Vec::new())
+    let (semester, attendance, attendance_semesters) =
+        match client.get_attendance_with_semesters(None).await {
+            Ok(res) => res,
+            Err(AumsError::PortalExpired) if !reuse_only => {
+                if let Some(pw) = keyring_get_password(&config.username)
+                    && client
+                        .login_with_retries(&config.username, &pw, 3)
+                        .await
+                        .is_ok()
+                {
+                    client
+                        .get_attendance_with_semesters(None)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    (String::new(), Vec::new(), Vec::new())
+                }
             }
-        }
-        Err(_) => (String::new(), Vec::new()),
-    };
+            Err(_) => (String::new(), Vec::new(), Vec::new()),
+        };
 
     let marks = match client.get_marks().await {
         Ok(report) => Some(report),
@@ -1514,8 +1800,8 @@ async fn fetch_and_send(
         Err(_) => None,
     };
 
-    let grades = match client.get_grades().await {
-        Ok(report) => Some(report),
+    let grades_res = match client.get_grades_with_semesters(None).await {
+        Ok(res) => Some(res),
         Err(AumsError::PortalExpired) if !reuse_only => {
             if let Some(pw) = keyring_get_password(&config.username)
                 && client
@@ -1523,12 +1809,16 @@ async fn fetch_and_send(
                     .await
                     .is_ok()
             {
-                client.get_grades().await.ok()
+                client.get_grades_with_semesters(None).await.ok()
             } else {
                 None
             }
         }
         Err(_) => None,
+    };
+    let (grades, grades_semesters) = match grades_res {
+        Some((report, sems)) => (Some(report), sems),
+        None => (None, Vec::new()),
     };
 
     let cache = DashboardCache {
@@ -1540,8 +1830,10 @@ async fn fetch_and_send(
             .collect(),
         semester: semester.clone(),
         attendance: attendance.clone(),
+        attendance_semesters: attendance_semesters.clone(),
         marks: marks.clone(),
         grades: grades.clone(),
+        grades_semesters: grades_semesters.clone(),
     };
     let _ = save_dashboard_cache(&cache);
 
@@ -1552,8 +1844,10 @@ async fn fetch_and_send(
             late_ok,
             overdue,
             attendance,
+            attendance_semesters,
             marks: marks.map(Box::new),
             grades: grades.map(Box::new),
+            grades_semesters,
             semester,
             synced_at,
         })
@@ -1606,5 +1900,29 @@ fn to_view(
         time_to_submit: a.time_to_submit(now),
         due_str,
         bucket: a.bucket(now),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neighbor_semester_moves_clamps_and_recovers() {
+        let options = vec!["1".to_string(), "2".to_string(), "3".to_string()];
+        assert_eq!(neighbor_semester(&options, "3", -1), Some("2".into()));
+        assert_eq!(neighbor_semester(&options, "2", 1), Some("3".into()));
+        assert_eq!(neighbor_semester(&options, "1", -1), None);
+        assert_eq!(neighbor_semester(&options, "3", 1), None);
+        assert_eq!(neighbor_semester(&options, "", 1), Some("1".into()));
+        assert_eq!(neighbor_semester(&[], "1", -1), None);
+    }
+
+    #[test]
+    fn semester_progress_reports_position() {
+        let options = vec!["1".to_string(), "2".to_string(), "3".to_string()];
+        assert_eq!(semester_progress(&options, "2").as_deref(), Some("2/3"));
+        assert_eq!(semester_progress(&options, "9"), None);
+        assert_eq!(semester_progress(&options[..1], "1"), None);
     }
 }

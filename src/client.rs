@@ -1,5 +1,6 @@
 use crate::attendance::{
-    ACTION_FIELD, AttendanceRecord, SEMESTER_FIELD, parse_attendance, parse_attendance_form,
+    ACTION_FIELD, AttendanceForm, AttendanceRecord, SEMESTER_FIELD, parse_attendance,
+    parse_attendance_form,
 };
 use crate::config::{
     CachedSubmissionStatus, Config, StoredCookie, clear_session, load_session_cookies,
@@ -851,10 +852,7 @@ impl AumsClient {
         }
     }
 
-    pub async fn get_attendance(
-        &self,
-        semester: Option<&str>,
-    ) -> Result<(String, Vec<AttendanceRecord>)> {
+    async fn fetch_attendance_form(&self) -> Result<(String, AttendanceForm)> {
         let url = self.config.attendance_url();
         let service_url = self.config.service_url();
         let page = self
@@ -875,7 +873,23 @@ impl AumsClient {
         let Some(form) = parse_attendance_form(&page_html) else {
             return Err(AumsError::PortalExpired);
         };
+        Ok((page_url, form))
+    }
 
+    pub async fn get_attendance(
+        &self,
+        semester: Option<&str>,
+    ) -> Result<(String, Vec<AttendanceRecord>)> {
+        let (label, records, _) = self.get_attendance_with_semesters(semester).await?;
+        Ok((label, records))
+    }
+
+    pub async fn get_attendance_with_semesters(
+        &self,
+        semester: Option<&str>,
+    ) -> Result<(String, Vec<AttendanceRecord>, Vec<String>)> {
+        let (page_url, form) = self.fetch_attendance_form().await?;
+        let labels: Vec<String> = form.semesters.iter().map(|(k, _)| k.clone()).collect();
         let sem_map: HashMap<&str, &str> = form
             .semesters
             .iter()
@@ -885,10 +899,9 @@ impl AumsClient {
         if let Some(wanted) = semester
             && !sem_map.contains_key(wanted)
         {
-            let avail: Vec<&str> = form.semesters.iter().map(|(k, _)| k.as_str()).collect();
             return Err(AumsError::General(format!(
                 "Unknown semester {wanted:?}. Available: {}",
-                avail.join(", ")
+                labels.join(", ")
             )));
         }
 
@@ -928,7 +941,7 @@ impl AumsClient {
             };
 
             if !records.is_empty() || semester.is_some() {
-                return Ok((label, records));
+                return Ok((label, records, labels));
             }
         }
 
@@ -1001,9 +1014,17 @@ impl AumsClient {
         Ok(report)
     }
 
-    pub async fn get_grades(&self) -> Result<GradesReport> {
+    pub async fn get_grades(&self, semester: Option<&str>) -> Result<GradesReport> {
+        let (report, _) = self.get_grades_with_semesters(semester).await?;
+        Ok(report)
+    }
+
+    pub async fn get_grades_with_semesters(
+        &self,
+        semester: Option<&str>,
+    ) -> Result<(GradesReport, Vec<String>)> {
         // The marks selector stops at the current term; the grades selector also
-        // lists future terms, so use the marks page to identify the current one.
+        // lists future terms, so use the marks page to identify past/current ones.
         let marks_url = self.config.marks_url();
         let (_, marks_form) = self
             .fetch_report_page(&marks_url, MARKS_INIT_ACTION)
@@ -1014,15 +1035,45 @@ impl AumsClient {
 
         let url = self.config.grades_url();
         let (page_url, form) = self.fetch_report_page(&url, GRADES_INIT_ACTION).await?;
-        let Some((label, value)) = form
+        let available: Vec<String> = marks_form
             .semesters
             .iter()
-            .find(|(label, _)| label == &current_label)
-            .cloned()
-        else {
-            return Err(AumsError::General(format!(
-                "Current semester {current_label} not offered on AUMS grades page"
-            )));
+            .map(|(label, _)| label.clone())
+            .filter(|label| form.semesters.iter().any(|(l, _)| l == label))
+            .collect();
+
+        let (label, value) = match semester {
+            Some(wanted) => {
+                let Some(option) = available
+                    .iter()
+                    .find(|label| label.as_str() == wanted)
+                    .and_then(|label| {
+                        form.semesters
+                            .iter()
+                            .find(|(candidate, _)| candidate == label)
+                    })
+                    .cloned()
+                else {
+                    return Err(AumsError::General(format!(
+                        "Unknown semester {wanted:?}. Available: {}",
+                        available.join(", ")
+                    )));
+                };
+                option
+            }
+            None => {
+                let Some(option) = form
+                    .semesters
+                    .iter()
+                    .find(|(label, _)| label == &current_label)
+                    .cloned()
+                else {
+                    return Err(AumsError::General(format!(
+                        "Current semester {current_label} not offered on AUMS grades page"
+                    )));
+                };
+                option
+            }
         };
         let html = self
             .post_report_form(&page_url, &form, &value, GRADES_SELECT_ACTION)
@@ -1031,7 +1082,7 @@ impl AumsClient {
             AumsError::General("Could not read grades table from AUMS".to_string())
         })?;
         report.semester = label;
-        Ok(report)
+        Ok((report, available))
     }
 
     pub async fn fetch_assignments_enriched(
